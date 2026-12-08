@@ -291,12 +291,14 @@ void main() {
         );
         expect(checked, everyElement(endsWith('\n')));
         expect(turn.rejectedLines, 1);
-        // The retry is sampled and may end the reply, or write an empty
-        // line; the reply keeps the lines that passed, in order.
-        expect(checked, hasLength(greaterThanOrEqualTo(2)));
+        // The reply keeps the lines that passed, in order. The retry
+        // continues from the first line: one new line on it, not a third.
+        expect(checked, hasLength(greaterThan(2)));
         expect(turn.text, startsWith('B=\n'));
         final passed = [...checked]..removeAt(1);
         expect(turn.text, startsWith(passed.last));
+        expect(checked[2], startsWith(checked[0]));
+        expect('\n'.allMatches(checked[2]).length, 2);
         expect(model.history.length, turn.promptTokens + turn.generatedTokens);
       });
 
