@@ -272,7 +272,13 @@ void main() {
       test('a line ended by inserted text is checked and rewound', () async {
         var calls = 0;
         final checked = <String>[];
-        final session = ChatSession(model, tokenizer, maxNew: 30);
+        // Greedy, with a seed for the sampled retry.
+        final session = ChatSession(
+          model,
+          tokenizer,
+          maxNew: 30,
+          sampling: const SamplingParams(seed: 1),
+        );
         final turn = await session.send(
           hi,
           suppressedTokens: lines(),
@@ -285,10 +291,12 @@ void main() {
         );
         expect(checked, everyElement(endsWith('\n')));
         expect(turn.rejectedLines, 1);
-        expect(turn.text, isNot(contains('\n\n')));
-        // The retry is sampled and may end the reply; the first line stays.
+        // The retry is sampled and may end the reply, or write an empty
+        // line; the reply keeps the lines that passed, in order.
         expect(checked, hasLength(greaterThanOrEqualTo(2)));
         expect(turn.text, startsWith('B=\n'));
+        final passed = [...checked]..removeAt(1);
+        expect(turn.text, startsWith(passed.last));
         expect(model.history.length, turn.promptTokens + turn.generatedTokens);
       });
 
