@@ -7,12 +7,14 @@
 ///        `[--backend=auto|cpu|gpu] [--context=4096]`
 ///        `[--steps=2,4,6,8] [--problems=20] [--seed=1]`
 ///        `[--temperature=0.7] [--top-k=20] [--top-p=0.8]`
-///        `[--thinking=off|on] [--calculator=off|on]`
+///        `[--thinking=off|on] [--budget=N] [--guard=off|on]`
+///        `[--calculator=off|on]`
 ///        `[--out=words.jsonl] [--keep-text=off|on]`
 ///
 /// For each length in --steps it solves --problems problems, seeds from
 /// --seed up, so that runs with and without --calculator see the same
-/// problems. Each problem prints a line and, with --out, appends a JSON
+/// problems. --budget and --guard bound the reasoning as
+/// ChatSession.thinkingBudget and repetitionGuard do. Each problem prints a line and, with --out, appends a JSON
 /// record; Ctrl-C ends after the problem in progress and prints a summary
 /// per length.
 library;
@@ -27,7 +29,8 @@ const _usage =
     'usage: dart run tool/word_problem_canary.dart <bundle> '
     '[--backend=auto|cpu|gpu] [--context=N] [--steps=2,4,6,8] '
     '[--problems=20] [--seed=1] [--temperature=0.7] [--top-k=20] '
-    '[--top-p=0.8] [--thinking=off|on] [--calculator=off|on] '
+    '[--top-p=0.8] [--thinking=off|on] [--budget=N] [--guard=off|on] '
+    '[--calculator=off|on] '
     '[--out=words.jsonl] [--keep-text=off|on]';
 
 Never _fail(String message) {
@@ -58,6 +61,8 @@ Future<void> main(List<String> args) async {
     'top-k',
     'top-p',
     'thinking',
+    'budget',
+    'guard',
     'calculator',
     'out',
     'keep-text',
@@ -91,6 +96,10 @@ Future<void> main(List<String> args) async {
   final topK = parse('top-k', '20', int.tryParse);
   final topP = parse('top-p', '0.8', double.tryParse);
   final thinking = flag('thinking');
+  final budget = options['budget'] == null
+      ? null
+      : parse('budget', '', int.tryParse);
+  final guard = flag('guard') ? const RepetitionGuard() : null;
   final calculator = flag('calculator');
   final out = options['out'] == null ? null : File(options['out']!);
   final keepText = flag('keep-text');
@@ -114,6 +123,8 @@ Future<void> main(List<String> args) async {
     'top_k': topK,
     'top_p': topP,
     'thinking': thinking,
+    'budget': budget,
+    'guard': guard != null,
     'calculator': calculator,
   };
   stdout.writeln(
@@ -141,6 +152,8 @@ Future<void> main(List<String> args) async {
           seed: seed * 1000 + steps,
         ),
         enableThinking: thinking,
+        thinkingBudget: budget,
+        repetitionGuard: guard,
       );
       final sw = Stopwatch()..start();
       final turn = await session.send(
@@ -173,6 +186,7 @@ Future<void> main(List<String> args) async {
         'prompt_tokens': turn.promptTokens,
         'generated_tokens': turn.generatedTokens,
         'inserted_tokens': turn.insertedTokens,
+        'thinking_cut': turn.thinkingCut,
         'seconds': seconds,
         if (keepText) 'problem': problem.text,
         if (keepText) 'text': turn.text,
