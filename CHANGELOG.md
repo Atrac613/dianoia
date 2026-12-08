@@ -17,6 +17,12 @@
   running sum a model gets right, live. With the inputs numbered and the
   sums written by a calculator, Qwen3-1.7B got all 200 steps right in
   every round. See `docs/long_reasoning.md`.
+- `Calculator` (exported) evaluates the arithmetic expression that ends
+  a line; `Calculator.complete` writes its result as a `send` `insert`.
+- Lab: `tool/word_problem_canary.dart` grades answers and calculations
+  on generated word problems, with or without thinking and a calculator.
+  With thinking and a 4,096-token budget, Qwen3-1.7B answered 55 of 60
+  right with the calculator and 52 without; 0.6B about half.
 
 ## 0.6.0
 

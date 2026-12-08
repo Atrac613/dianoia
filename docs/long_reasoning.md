@@ -26,7 +26,8 @@ offers against that and what a live canary measured.
 - **Inserted text** (`send(insert:)`): after each generated token a tool
   may write the next part of the reply, for example the result of a sum
   the model has just written out. The model continues from it
-  (`ChatTurn.insertedTokens`).
+  (`ChatTurn.insertedTokens`). `Calculator.complete` is such a tool: when
+  a line ends in an arithmetic expression and `=`, it writes the result.
 
 ## The canary
 
@@ -94,3 +95,84 @@ What the runs show:
 In short: make each step depend only on what is in front of the model,
 check its lines to catch slips, and give a tool what the model gets
 confidently wrong. A bigger model alone moved none of these limits much.
+
+## Word problems
+
+A running sum says where each calculation goes. A word problem does not:
+the model has to turn sentences into the right calculations first.
+`tool/word_problem_canary.dart` follows a stock of goods through N
+changes (receives, sells, buys boxes of, ships out crates of, doubles or
+triples, splits among branches and keeps one share), asks for the final
+count on an `Answer:` line, and grades the answer and every `expression =
+result` the reply writes. A wrong answer is counted as `arithmetic` when
+any calculation was wrong, `setup` when all were right, and `noAnswer`
+when no number came out. `--example=on` (the default) adds a worked
+example problem to the prompt, `--calculator=on` writes results through
+`Calculator.complete`, and `--thinking=on --budget=… --guard=on` lets
+the model reason first.
+
+```bash
+dart run tool/word_problem_canary.dart <bundle> --context=8160 \
+  --steps=2,4,6,8 --problems=15 --thinking=on --budget=4096 --guard=on \
+  --calculator=on --example=off --temperature=0.6 --top-p=0.95 \
+  --out=build/words/run.jsonl
+```
+
+Same models and machine, 15 problems a length (60 a row). Thinking off
+ran at temperature 0.7, top-p 0.8, with the example; thinking on at
+temperature 0.6, top-p 0.95, top-k 20, as Qwen recommends. Cells are
+problems answered right; the last column counts calculations written
+wrong.
+
+| Model and conditions | N=2 | N=4 | N=6 | N=8 | Right | Wrong calculations |
+|---|---|---|---|---|---|---|
+| 0.6B | 4 | 0 | 0 | 0 | 4 | 45/347 |
+| 0.6B, calculator | 3 | 1 | 1 | 0 | 5 | 1/324 |
+| 0.6B, thinking 2,048, example | 8 | 5 | 4 | 2 | 19 | 47/415 |
+| 0.6B, thinking 2,048, example, calculator | 8 | 6 | 4 | 3 | 21 | 2/392 |
+| 0.6B, thinking 4,096 | 9 | 7 | 4 | 9 | 29 | 6/285 |
+| 0.6B, thinking 4,096, calculator | 10 | 6 | 3 | 12 | 31 | 0/271 |
+| 1.7B | 9 | 6 | 5 | 4 | 24 | 62/445 |
+| 1.7B, calculator | 9 | 8 | 5 | 6 | 28 | 0/388 |
+| 1.7B, thinking 2,048, example | 15 | 13 | 13 | 12 | 53 | 6/482 |
+| 1.7B, thinking 2,048, example, calculator | 14 | 13 | 9 | 13 | 49 | 0/519 |
+| 1.7B, thinking 4,096 | 14 | 12 | 12 | 14 | 52 | 24/243 |
+| 1.7B, thinking 4,096, calculator | 14 | 14 | 14 | 13 | 55 | 0/221 |
+
+With thinking on, what mattered most was whether the model closed its
+reasoning itself or the budget closed it:
+
+| Model and conditions | Closed itself | Cut at the budget |
+|---|---|---|
+| 0.6B, thinking 2,048, example | 16/28 | 3/32 |
+| 0.6B, thinking 2,048, example, calculator | 16/30 | 5/30 |
+| 0.6B, thinking 4,096 | 26/44 | 3/16 |
+| 0.6B, thinking 4,096, calculator | 28/47 | 3/13 |
+| 1.7B, thinking 2,048, example | 30/31 | 23/29 |
+| 1.7B, thinking 2,048, example, calculator | 34/35 | 15/25 |
+| 1.7B, thinking 4,096 | 49/50 | 3/10 |
+| 1.7B, thinking 4,096, calculator | 50/53 | 5/7 |
+
+What the runs show:
+
+- **Here the order reverses: thinking first.** Without it, 0.6B gets
+  almost nothing past two steps, and the calculator cannot help a model
+  that sets the problem up wrong. Thinking about doubles 1.7B's right
+  answers and takes 0.6B's from 4 to about 30.
+- **Give the thinking room.** Reasoning cut at the budget is mostly
+  wrong, and cut replies often wrote the example's answer before the real
+  one. At 4,096 tokens without the example, 0.6B closed its reasoning
+  itself in three quarters of the problems and answered about half right.
+  The budget and the example changed together, so the runs do not say
+  which mattered; the cuts falling by half points to the budget.
+- **The calculator removes wrong calculations, not wrong answers.** Every
+  run with it wrote at most two wrong results, but it gained only a few
+  answers: what is left is misreading the problem (`setup`), for example
+  taking "ships out" as an addition or "keeps one share" as dividing and
+  adding one, and reasoning that never finished.
+- With 15 problems a length, a difference of two or so in a cell is
+  noise.
+
+On word problems, a calculator helps only once the model reliably knows
+what to calculate; until then, reasoning time is worth more than
+arithmetic.
