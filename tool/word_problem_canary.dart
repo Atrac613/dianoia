@@ -8,7 +8,7 @@
 ///        `[--steps=2,4,6,8] [--problems=20] [--seed=1]`
 ///        `[--temperature=0.7] [--top-k=20] [--top-p=0.8]`
 ///        `[--thinking=off|on] [--budget=N] [--guard=off|on]`
-///        `[--calculator=off|on] [--example=on|off]`
+///        `[--calculator=off|on] [--example=on|off] [--votes=1]`
 ///        `[--out=words.jsonl] [--keep-text=off|on]`
 ///
 /// For each length in --steps it solves --problems problems, seeds from
@@ -16,9 +16,12 @@
 /// problems. --budget and --guard bound the reasoning as
 /// ChatSession.thinkingBudget and repetitionGuard do. --example=off
 /// describes the form of the work without a worked example
-/// (WordProblem.prompt). Each problem prints a line and, with --out, appends a JSON
-/// record; Ctrl-C ends after the problem in progress and prints a summary
-/// per length.
+/// (WordProblem.prompt). --votes=N solves each problem N times with
+/// different seeds and also grades the commonest answer
+/// (WordProblem.majority); the first vote samples as a run without
+/// --votes does. Each reply prints a line and, with --out, appends a
+/// JSON record; Ctrl-C ends after the reply in progress and prints a
+/// summary per length.
 library;
 
 import 'dart:async';
@@ -32,7 +35,7 @@ const _usage =
     '[--backend=auto|cpu|gpu] [--context=N] [--steps=2,4,6,8] '
     '[--problems=20] [--seed=1] [--temperature=0.7] [--top-k=20] '
     '[--top-p=0.8] [--thinking=off|on] [--budget=N] [--guard=off|on] '
-    '[--calculator=off|on] [--example=on|off] '
+    '[--calculator=off|on] [--example=on|off] [--votes=1] '
     '[--out=words.jsonl] [--keep-text=off|on]';
 
 Never _fail(String message) {
@@ -67,6 +70,7 @@ Future<void> main(List<String> args) async {
     'guard',
     'calculator',
     'example',
+    'votes',
     'out',
     'keep-text',
   };
@@ -105,6 +109,10 @@ Future<void> main(List<String> args) async {
   final guard = flag('guard') ? const RepetitionGuard() : null;
   final calculator = flag('calculator');
   final example = options['example'] == null || flag('example');
+  final votes = parse('votes', '1', (s) {
+    final n = int.tryParse(s);
+    return n == null || n < 1 ? null : n;
+  });
   final out = options['out'] == null ? null : File(options['out']!);
   final keepText = flag('keep-text');
 
@@ -131,6 +139,7 @@ Future<void> main(List<String> args) async {
     'guard': guard != null,
     'calculator': calculator,
     'example': example,
+    'votes': votes,
   };
   stdout.writeln(
     'settings: ${settings.entries.map((e) => '${e.key}=${e.value}').join(' ')}',
@@ -148,68 +157,91 @@ Future<void> main(List<String> args) async {
     for (var seed = firstSeed; seed < firstSeed + problems; seed++) {
       if (stopping) break;
       final problem = WordProblem(steps, seed: seed);
-      final session = model.chat(
-        maxNewTokens: model.contextLength,
-        sampling: SamplingParams(
-          temperature: temperature,
-          topK: topK,
-          topP: topP,
-          seed: seed * 1000 + steps,
-        ),
-        enableThinking: thinking,
-        thinkingBudget: budget,
-        repetitionGuard: guard,
-      );
-      final sw = Stopwatch()..start();
-      final turn = await session.send(
-        {'role': 'user', 'content': problem.prompt(example: example)},
-        insert: calculator ? Calculator.complete : null,
-        onText: (text) async {
-          // Let Ctrl-C through once a line (see reasoning_canary.dart).
-          if (text.endsWith('\n')) await Future<void>.delayed(Duration.zero);
-          return !stopping;
-        },
-      );
-      final seconds = sw.elapsedMicroseconds / 1e6;
-      final grade = problem.grade(turn.text);
-      stdout.writeln(
-        '[N=$steps seed=$seed] ${grade.correct ? '✓' : '✗'} '
-        '${grade.given} (${problem.answer})  '
-        '${grade.calculations - grade.wrongCalculations}/'
-        '${grade.calculations} calculations right  '
-        '${turn.generatedTokens} tok  ${seconds.toStringAsFixed(1)} s'
-        '${grade.error == null ? '' : '  ${grade.error!.name}'}',
-      );
-      final record = {
-        'time': DateTime.now().toUtc().toIso8601String(),
-        ...settings,
-        'steps': steps,
-        'seed': seed,
-        'answer': problem.answer,
-        ...grade.toJson(),
-        'interrupted': stopping,
-        'prompt_tokens': turn.promptTokens,
-        'generated_tokens': turn.generatedTokens,
-        'inserted_tokens': turn.insertedTokens,
-        'thinking_cut': turn.thinkingCut,
-        'seconds': seconds,
-        if (keepText) 'problem': problem.text,
-        if (keepText) 'text': turn.text,
-      };
-      records.add(record);
-      out?.writeAsStringSync('${jsonEncode(record)}\n', mode: FileMode.append);
+      final given = <num?>[];
+      for (var vote = 0; vote < votes && !stopping; vote++) {
+        final session = model.chat(
+          maxNewTokens: model.contextLength,
+          sampling: SamplingParams(
+            temperature: temperature,
+            topK: topK,
+            topP: topP,
+            seed: seed * 1000 + steps + 7919 * vote,
+          ),
+          enableThinking: thinking,
+          thinkingBudget: budget,
+          repetitionGuard: guard,
+        );
+        final sw = Stopwatch()..start();
+        final turn = await session.send(
+          {'role': 'user', 'content': problem.prompt(example: example)},
+          insert: calculator ? Calculator.complete : null,
+          onText: (text) async {
+            // Let Ctrl-C through once a line (see reasoning_canary.dart).
+            if (text.endsWith('\n')) {
+              await Future<void>.delayed(Duration.zero);
+            }
+            return !stopping;
+          },
+        );
+        final seconds = sw.elapsedMicroseconds / 1e6;
+        final grade = problem.grade(turn.text);
+        given.add(grade.given);
+        stdout.writeln(
+          '[N=$steps seed=$seed${votes > 1 ? ' vote=$vote' : ''}] '
+          '${grade.correct ? '✓' : '✗'} '
+          '${grade.given} (${problem.answer})  '
+          '${grade.calculations - grade.wrongCalculations}/'
+          '${grade.calculations} calculations right  '
+          '${turn.generatedTokens} tok  ${seconds.toStringAsFixed(1)} s'
+          '${grade.error == null ? '' : '  ${grade.error!.name}'}',
+        );
+        final record = {
+          'time': DateTime.now().toUtc().toIso8601String(),
+          ...settings,
+          'steps': steps,
+          'seed': seed,
+          'vote': vote,
+          'answer': problem.answer,
+          ...grade.toJson(),
+          'interrupted': stopping,
+          'prompt_tokens': turn.promptTokens,
+          'generated_tokens': turn.generatedTokens,
+          'inserted_tokens': turn.insertedTokens,
+          'thinking_cut': turn.thinkingCut,
+          'seconds': seconds,
+          if (keepText) 'problem': problem.text,
+          if (keepText) 'text': turn.text,
+        };
+        records.add(record);
+        out?.writeAsStringSync(
+          '${jsonEncode(record)}\n',
+          mode: FileMode.append,
+        );
+      }
+      if (votes > 1 && given.length == votes) {
+        final majority = WordProblem.majority(given);
+        stdout.writeln(
+          '[N=$steps seed=$seed majority] '
+          '${majority == problem.answer ? '✓' : '✗'} $majority '
+          '(${problem.answer})',
+        );
+      }
     }
   }
   await sigint.cancel();
-  _summary(records);
+  _summary(records, votes);
   await model.close();
 }
 
-/// How each length fared: problems, right answers, and wrong answers by
-/// cause.
-void _summary(List<Map<String, Object?>> records) {
+/// How each length fared: replies, right answers, and wrong answers by
+/// cause; with [votes] over one, also problems whose commonest answer
+/// was right.
+void _summary(List<Map<String, Object?>> records, int votes) {
   if (records.isEmpty) return;
-  stdout.writeln('\nsteps  problems  right  arithmetic  setup  no answer');
+  stdout.writeln(
+    '\nsteps  replies  right  arithmetic  setup  no answer'
+    '${votes > 1 ? '  problems  majority right' : ''}',
+  );
   final lengths = {for (final r in records) r['steps']! as int}.toList()
     ..sort();
   for (final steps in lengths) {
@@ -218,12 +250,32 @@ void _summary(List<Map<String, Object?>> records) {
         if (r['steps'] == steps) r,
     ];
     int count(String? error) => rs.where((r) => r['error'] == error).length;
-    stdout.writeln(
-      '${'$steps'.padLeft(5)}  ${'${rs.length}'.padLeft(8)}  '
-      '${'${count(null)}'.padLeft(5)}  '
-      '${'${count('arithmetic')}'.padLeft(10)}  '
-      '${'${count('setup')}'.padLeft(5)}  '
-      '${'${count('noAnswer')}'.padLeft(9)}',
-    );
+    var line =
+        '${'$steps'.padLeft(5)}  ${'${rs.length}'.padLeft(7)}  '
+        '${'${count(null)}'.padLeft(5)}  '
+        '${'${count('arithmetic')}'.padLeft(10)}  '
+        '${'${count('setup')}'.padLeft(5)}  '
+        '${'${count('noAnswer')}'.padLeft(9)}';
+    if (votes > 1) {
+      final bySeed = <int, List<Map<String, Object?>>>{};
+      for (final r in rs) {
+        (bySeed[r['seed']! as int] ??= []).add(r);
+      }
+      final complete = [
+        for (final replies in bySeed.values)
+          if (replies.length == votes) replies,
+      ];
+      final right = complete.where(
+        (replies) =>
+            WordProblem.majority([
+              for (final r in replies) r['given'] as num?,
+            ]) ==
+            replies.first['answer'],
+      );
+      line +=
+          '  ${'${complete.length}'.padLeft(8)}  '
+          '${'${right.length}'.padLeft(14)}';
+    }
+    stdout.writeln(line);
   }
 }
