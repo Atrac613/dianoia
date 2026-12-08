@@ -1,0 +1,42 @@
+import 'package:dianoia/lab.dart';
+import 'package:test/test.dart';
+
+void main() {
+  group('WordProblem', () {
+    test('the same seed gives the same problem', () {
+      final a = WordProblem(6, seed: 3);
+      final b = WordProblem(6, seed: 3);
+      expect(a.text, b.text);
+      expect(a.answer, b.answer);
+      expect(WordProblem(6, seed: 4).text, isNot(a.text));
+    });
+
+    test('has one sentence a step and a positive answer', () {
+      for (var seed = 1; seed <= 50; seed++) {
+        final p = WordProblem(8, seed: seed);
+        expect(RegExp(r'Then ').allMatches(p.text), hasLength(8));
+        expect(p.answer, greaterThan(0));
+      }
+    });
+
+    test('grades answers and tells arithmetic from setup', () {
+      final p = WordProblem(2, seed: 1);
+      final right = p.grade('1 + 1 = 2\nAnswer: ${p.answer}');
+      expect(right.correct, isTrue);
+      expect(right.error, isNull);
+      expect(right.calculations, 1);
+      final slip = p.grade('1 + 1 = 3\nAnswer: ${p.answer + 1}');
+      expect(slip.error, WordProblemError.arithmetic);
+      expect(slip.wrongCalculations, 1);
+      final setup = p.grade('1 + 1 = 2\n**Answer:** ${p.answer + 1}');
+      expect(setup.error, WordProblemError.setup);
+      expect(setup.given, p.answer + 1);
+      expect(p.grade('I am not sure.').error, WordProblemError.noAnswer);
+      expect(p.grade('It is ${p.answer}.').correct, isTrue);
+      expect(
+        p.grade('<think>Answer: 1</think>Answer: ${p.answer}').correct,
+        isTrue,
+      );
+    });
+  });
+}

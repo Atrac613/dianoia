@@ -1,0 +1,210 @@
+/// Generated word problems of a chosen number of steps, with known
+/// answers, for seeing whether what helps the running-sum canary
+/// (reasoning_canary.dart) helps when the model has to set up each
+/// calculation itself (tool/word_problem_canary.dart).
+///
+/// A problem follows one stock of goods through [WordProblem.steps]
+/// changes: deliveries, sales, boxes bought or sold, growth, and sharing
+/// out. Each change takes one calculation, mostly with three-digit
+/// numbers, so a long problem is a long chain of small setups and sums.
+library;
+
+import 'dart:math' as math;
+
+import 'calculator.dart';
+
+/// What went wrong in a reply, as far as can be told from its text.
+enum WordProblemError {
+  /// No `Answer:` line, and no number to take as the answer.
+  noAnswer,
+
+  /// A calculation `expression = result` whose result is wrong.
+  arithmetic,
+
+  /// Every calculation right, yet the answer is wrong: the setup was.
+  setup,
+}
+
+final class WordProblem {
+  WordProblem(this.steps, {required this.seed}) : assert(steps > 0) {
+    final random = math.Random(seed * 7919 + steps);
+    final place = _places[random.nextInt(_places.length)];
+    final (plural, singular) = _goods[random.nextInt(_goods.length)];
+    var stock = 200 + random.nextInt(800);
+    final sentences = ['${place.$1} has $stock $plural.'];
+    var made = 0;
+    while (made < steps) {
+      final kind = random.nextInt(6);
+      final String sentence;
+      switch (kind) {
+        case 0:
+          final b = 100 + random.nextInt(900);
+          stock += b;
+          sentence = 'Then ${place.$2} receives $b more.';
+        case 1:
+          if (stock < 150) continue;
+          final b = 50 + random.nextInt(stock - 100);
+          stock -= b;
+          sentence = 'Then ${place.$2} sells $b of them.';
+        case 2:
+          final k = 2 + random.nextInt(8);
+          final b = 11 + random.nextInt(89);
+          stock += k * b;
+          sentence =
+              'Then ${place.$2} buys $k boxes with $b $plural in each box.';
+        case 3:
+          final k = 2 + random.nextInt(8);
+          final most = (stock - 1) ~/ k;
+          if (most < 11) continue;
+          final b = 11 + random.nextInt(math.min(most, 99) - 10);
+          stock -= k * b;
+          sentence =
+              'Then ${place.$2} ships out $k crates with $b $plural in '
+              'each crate.';
+        case 4:
+          if (stock > 3000) continue;
+          final k = 2 + random.nextInt(2);
+          stock *= k;
+          sentence =
+              'Then the number of $plural ${k == 2 ? 'doubles' : 'triples'}.';
+        default:
+          final divisors = [
+            for (var k = 2; k <= 9; k++)
+              if (stock % k == 0) k,
+          ];
+          if (divisors.isEmpty) continue;
+          final k = divisors[random.nextInt(divisors.length)];
+          stock ~/= k;
+          sentence =
+              'Then ${place.$2} splits the $plural equally among $k '
+              'branches and keeps one share.';
+      }
+      sentences.add(sentence);
+      made++;
+    }
+    text =
+        '${sentences.join(' ')} How many $plural does ${place.$2} have '
+        'now? Count each $singular.';
+    answer = stock;
+  }
+
+  final int steps;
+  final int seed;
+
+  /// The problem, one sentence a change.
+  late final String text;
+  late final int answer;
+
+  static const _places = [
+    ('A warehouse', 'the warehouse'),
+    ('A library', 'the library'),
+    ('A farm', 'the farm'),
+    ('A bakery', 'the bakery'),
+    ('A toy shop', 'the shop'),
+  ];
+
+  static const _goods = [
+    ('crayons', 'crayon'),
+    ('books', 'book'),
+    ('eggs', 'egg'),
+    ('cookies', 'cookie'),
+    ('marbles', 'marble'),
+  ];
+
+  /// The user message: the problem and a worked example of how to write
+  /// the work (small models copy a bare example line such as `345 + 120 =
+  /// 465` into their answer). The form is asked for with or without a
+  /// calculator, so that the calculator alone differs between runs.
+  String get prompt =>
+      'Solve the problem step by step. Write each calculation on its own '
+      'line as an expression, an equals sign and its result, and end with '
+      '"Answer:" and the number, as in this example.\n\n'
+      'Example problem: A shop has 120 pens. Then the shop sells 45 of '
+      'them. Then the shop buys 3 boxes with 12 pens in each box. How many '
+      'pens does the shop have now?\n'
+      '120 - 45 = 75\n'
+      '3 * 12 = 36\n'
+      '75 + 36 = 111\n'
+      'Answer: 111\n\n'
+      'Problem: $text';
+
+  static final _answer = RegExp(r'Answer:\**\s*\$?\s*(-?[\d,]+(?:\.\d+)?)');
+  static final _anyNumber = RegExp(r'-?\d[\d,]*(?:\.\d+)?');
+  static final _result = RegExp(r'^\s*\$?\s*(-?[\d,]+(?:\.\d+)?)');
+
+  /// Grades a whole reply.
+  WordProblemGrade grade(String reply) {
+    final text = reply.contains('</think>')
+        ? reply.substring(reply.lastIndexOf('</think>') + 8)
+        : reply;
+    num? given;
+    final answers = _answer.allMatches(text).toList();
+    final source = answers.isNotEmpty
+        ? answers.last.group(1)
+        : _anyNumber.allMatches(text).lastOrNull?.group(0);
+    if (source != null) given = num.tryParse(source.replaceAll(',', ''));
+    var calculations = 0;
+    var wrong = 0;
+    for (final line in text.split('\n')) {
+      for (
+        var at = line.indexOf('=');
+        at >= 0;
+        at = line.indexOf('=', at + 1)
+      ) {
+        final value = Calculator.evaluateTail(line.substring(0, at));
+        final result = _result.firstMatch(line.substring(at + 1));
+        if (value == null || result == null) continue;
+        calculations++;
+        final written = double.parse(result.group(1)!.replaceAll(',', ''));
+        if ((written - value).abs() > 0.01 * math.max(1, value.abs() / 1000)) {
+          wrong++;
+        }
+      }
+    }
+    final correct = given != null && given == answer;
+    return WordProblemGrade(
+      correct: correct,
+      given: given,
+      calculations: calculations,
+      wrongCalculations: wrong,
+      error: correct
+          ? null
+          : given == null
+          ? WordProblemError.noAnswer
+          : wrong > 0
+          ? WordProblemError.arithmetic
+          : WordProblemError.setup,
+    );
+  }
+}
+
+final class WordProblemGrade {
+  const WordProblemGrade({
+    required this.correct,
+    required this.given,
+    required this.calculations,
+    required this.wrongCalculations,
+    required this.error,
+  });
+
+  final bool correct;
+
+  /// The reply's answer: its last `Answer:`, or else its last number.
+  final num? given;
+
+  /// Calculations written as `expression = result`, and those wrong.
+  final int calculations;
+  final int wrongCalculations;
+
+  /// Why the answer is wrong; null when it is right. A wrong calculation
+  /// counts first, even when the answer was wrong for another reason too.
+  final WordProblemError? error;
+
+  Map<String, Object?> toJson() => {
+    'correct': correct,
+    'given': given,
+    'calculations': calculations,
+    'wrong_calculations': wrongCalculations,
+    'error': error?.name,
+  };
+}
