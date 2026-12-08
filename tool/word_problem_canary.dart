@@ -19,7 +19,8 @@
 /// (WordProblem.prompt). --votes=N solves each problem N times with
 /// different seeds and also grades the commonest answer
 /// (WordProblem.majority); the first vote samples as a run without
-/// --votes does. Each reply prints a line and, with --out, appends a
+/// --votes does, and a problem whose replies were cut short by Ctrl-C
+/// is left out of the majority. Each reply prints a line and, with --out, appends a
 /// JSON record; Ctrl-C ends after the reply in progress and prints a
 /// summary per length.
 library;
@@ -95,7 +96,11 @@ Future<void> main(List<String> args) async {
       : parse('context', '', int.tryParse);
   final ladder = parse('steps', '2,4,6,8', (s) {
     final steps = s.split(',').map(int.tryParse).toList();
-    return steps.any((n) => n == null || n < 1) ? null : steps.cast<int>();
+    // Lengths stay under 1000, so that seed * 1000 + steps (the sampling
+    // seed) is distinct for every problem.
+    return steps.any((n) => n == null || n < 1 || n >= 1000)
+        ? null
+        : steps.cast<int>();
   });
   final problems = parse('problems', '20', int.tryParse);
   final firstSeed = parse('seed', '1', int.tryParse);
@@ -158,6 +163,7 @@ Future<void> main(List<String> args) async {
       if (stopping) break;
       final problem = WordProblem(steps, seed: seed);
       final given = <num?>[];
+      var interrupted = false;
       for (var vote = 0; vote < votes && !stopping; vote++) {
         final session = model.chat(
           maxNewTokens: model.contextLength,
@@ -165,7 +171,8 @@ Future<void> main(List<String> args) async {
             temperature: temperature,
             topK: topK,
             topP: topP,
-            seed: seed * 1000 + steps + 7919 * vote,
+            // A stride apart from ChatSession's retry seeds (7919).
+            seed: seed * 1000 + steps + 104729 * vote,
           ),
           enableThinking: thinking,
           thinkingBudget: budget,
@@ -186,6 +193,7 @@ Future<void> main(List<String> args) async {
         final seconds = sw.elapsedMicroseconds / 1e6;
         final grade = problem.grade(turn.text);
         given.add(grade.given);
+        interrupted = interrupted || stopping;
         stdout.writeln(
           '[N=$steps seed=$seed${votes > 1 ? ' vote=$vote' : ''}] '
           '${grade.correct ? '✓' : '✗'} '
@@ -218,7 +226,8 @@ Future<void> main(List<String> args) async {
           mode: FileMode.append,
         );
       }
-      if (votes > 1 && given.length == votes) {
+      // A reply cut short by Ctrl-C does not vote.
+      if (votes > 1 && given.length == votes && !interrupted) {
         final majority = WordProblem.majority(given);
         stdout.writeln(
           '[N=$steps seed=$seed majority] '
@@ -263,7 +272,9 @@ void _summary(List<Map<String, Object?>> records, int votes) {
       }
       final complete = [
         for (final replies in bySeed.values)
-          if (replies.length == votes) replies,
+          if (replies.length == votes &&
+              replies.every((r) => r['interrupted'] != true))
+            replies,
       ];
       final right = complete.where(
         (replies) =>
