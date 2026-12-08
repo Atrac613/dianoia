@@ -1,0 +1,229 @@
+/// Word problems of growing length (lib/src/word_problem.dart), solved
+/// with or without a calculator writing each result
+/// (lib/src/calculator.dart), to see whether taking the arithmetic off a
+/// small model helps when it sets up every calculation itself.
+///
+/// Usage: `dart run tool/word_problem_canary.dart <bundle>`
+///        `[--backend=auto|cpu|gpu] [--context=4096]`
+///        `[--steps=2,4,6,8] [--problems=20] [--seed=1]`
+///        `[--temperature=0.7] [--top-k=20] [--top-p=0.8]`
+///        `[--thinking=off|on] [--budget=N] [--guard=off|on]`
+///        `[--calculator=off|on] [--example=on|off]`
+///        `[--out=words.jsonl] [--keep-text=off|on]`
+///
+/// For each length in --steps it solves --problems problems, seeds from
+/// --seed up, so that runs with and without --calculator see the same
+/// problems. --budget and --guard bound the reasoning as
+/// ChatSession.thinkingBudget and repetitionGuard do. --example=off
+/// describes the form of the work without a worked example
+/// (WordProblem.prompt). Each problem prints a line and, with --out, appends a JSON
+/// record; Ctrl-C ends after the problem in progress and prints a summary
+/// per length.
+library;
+
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:dianoia/lab.dart';
+
+const _usage =
+    'usage: dart run tool/word_problem_canary.dart <bundle> '
+    '[--backend=auto|cpu|gpu] [--context=N] [--steps=2,4,6,8] '
+    '[--problems=20] [--seed=1] [--temperature=0.7] [--top-k=20] '
+    '[--top-p=0.8] [--thinking=off|on] [--budget=N] [--guard=off|on] '
+    '[--calculator=off|on] [--example=on|off] '
+    '[--out=words.jsonl] [--keep-text=off|on]';
+
+Never _fail(String message) {
+  stderr
+    ..writeln(message)
+    ..writeln(_usage);
+  exit(64);
+}
+
+Future<void> main(List<String> args) async {
+  final positional = <String>[];
+  final options = <String, String>{};
+  for (final arg in args) {
+    if (arg.startsWith('--') && arg.contains('=')) {
+      final at = arg.indexOf('=');
+      options[arg.substring(2, at)] = arg.substring(at + 1);
+    } else {
+      positional.add(arg);
+    }
+  }
+  const known = {
+    'backend',
+    'context',
+    'steps',
+    'problems',
+    'seed',
+    'temperature',
+    'top-k',
+    'top-p',
+    'thinking',
+    'budget',
+    'guard',
+    'calculator',
+    'example',
+    'out',
+    'keep-text',
+  };
+  if (positional.length != 1) _fail('expected one bundle directory');
+  final unknown = options.keys.toSet().difference(known);
+  if (unknown.isNotEmpty) _fail('unknown options: ${unknown.join(', ')}');
+
+  T parse<T>(String name, String fallback, T? Function(String) parser) =>
+      parser(options[name] ?? fallback) ?? _fail('bad --$name');
+  bool flag(String name) => switch (options[name] ?? 'off') {
+    'on' => true,
+    'off' => false,
+    _ => _fail('--$name takes on or off'),
+  };
+
+  final backend = InferenceBackend.values
+      .where((b) => b.name == (options['backend'] ?? 'auto'))
+      .firstOrNull;
+  if (backend == null) _fail('bad --backend');
+  final context = options['context'] == null
+      ? null
+      : parse('context', '', int.tryParse);
+  final ladder = parse('steps', '2,4,6,8', (s) {
+    final steps = s.split(',').map(int.tryParse).toList();
+    return steps.any((n) => n == null || n < 1) ? null : steps.cast<int>();
+  });
+  final problems = parse('problems', '20', int.tryParse);
+  final firstSeed = parse('seed', '1', int.tryParse);
+  final temperature = parse('temperature', '0.7', double.tryParse);
+  final topK = parse('top-k', '20', int.tryParse);
+  final topP = parse('top-p', '0.8', double.tryParse);
+  final thinking = flag('thinking');
+  final budget = options['budget'] == null
+      ? null
+      : parse('budget', '', int.tryParse);
+  final guard = flag('guard') ? const RepetitionGuard() : null;
+  final calculator = flag('calculator');
+  final example = options['example'] == null || flag('example');
+  final out = options['out'] == null ? null : File(options['out']!);
+  final keepText = flag('keep-text');
+
+  stdout.writeln('loading ${positional.single} ...');
+  final model = await LocalModel.load(
+    positional.single,
+    backend: backend,
+    contextLength: context,
+  );
+  final settings = {
+    'model': () {
+      final parts = positional.single.split('/').where((p) => p.isNotEmpty);
+      return parts.last == 'bundle' && parts.length > 1
+          ? parts.elementAt(parts.length - 2)
+          : parts.last;
+    }(),
+    'backend': model.backend.name,
+    'context': model.contextLength,
+    'temperature': temperature,
+    'top_k': topK,
+    'top_p': topP,
+    'thinking': thinking,
+    'budget': budget,
+    'guard': guard != null,
+    'calculator': calculator,
+    'example': example,
+  };
+  stdout.writeln(
+    'settings: ${settings.entries.map((e) => '${e.key}=${e.value}').join(' ')}',
+  );
+
+  var stopping = false;
+  final sigint = ProcessSignal.sigint.watch().listen((_) {
+    if (stopping) exit(130);
+    stopping = true;
+    stdout.writeln('\nstopping after this problem ...');
+  });
+
+  final records = <Map<String, Object?>>[];
+  for (final steps in ladder) {
+    for (var seed = firstSeed; seed < firstSeed + problems; seed++) {
+      if (stopping) break;
+      final problem = WordProblem(steps, seed: seed);
+      final session = model.chat(
+        maxNewTokens: model.contextLength,
+        sampling: SamplingParams(
+          temperature: temperature,
+          topK: topK,
+          topP: topP,
+          seed: seed * 1000 + steps,
+        ),
+        enableThinking: thinking,
+        thinkingBudget: budget,
+        repetitionGuard: guard,
+      );
+      final sw = Stopwatch()..start();
+      final turn = await session.send(
+        {'role': 'user', 'content': problem.prompt(example: example)},
+        insert: calculator ? Calculator.complete : null,
+        onText: (text) async {
+          // Let Ctrl-C through once a line (see reasoning_canary.dart).
+          if (text.endsWith('\n')) await Future<void>.delayed(Duration.zero);
+          return !stopping;
+        },
+      );
+      final seconds = sw.elapsedMicroseconds / 1e6;
+      final grade = problem.grade(turn.text);
+      stdout.writeln(
+        '[N=$steps seed=$seed] ${grade.correct ? '✓' : '✗'} '
+        '${grade.given} (${problem.answer})  '
+        '${grade.calculations - grade.wrongCalculations}/'
+        '${grade.calculations} calculations right  '
+        '${turn.generatedTokens} tok  ${seconds.toStringAsFixed(1)} s'
+        '${grade.error == null ? '' : '  ${grade.error!.name}'}',
+      );
+      final record = {
+        'time': DateTime.now().toUtc().toIso8601String(),
+        ...settings,
+        'steps': steps,
+        'seed': seed,
+        'answer': problem.answer,
+        ...grade.toJson(),
+        'interrupted': stopping,
+        'prompt_tokens': turn.promptTokens,
+        'generated_tokens': turn.generatedTokens,
+        'inserted_tokens': turn.insertedTokens,
+        'thinking_cut': turn.thinkingCut,
+        'seconds': seconds,
+        if (keepText) 'problem': problem.text,
+        if (keepText) 'text': turn.text,
+      };
+      records.add(record);
+      out?.writeAsStringSync('${jsonEncode(record)}\n', mode: FileMode.append);
+    }
+  }
+  await sigint.cancel();
+  _summary(records);
+  await model.close();
+}
+
+/// How each length fared: problems, right answers, and wrong answers by
+/// cause.
+void _summary(List<Map<String, Object?>> records) {
+  if (records.isEmpty) return;
+  stdout.writeln('\nsteps  problems  right  arithmetic  setup  no answer');
+  final lengths = {for (final r in records) r['steps']! as int}.toList()
+    ..sort();
+  for (final steps in lengths) {
+    final rs = [
+      for (final r in records)
+        if (r['steps'] == steps) r,
+    ];
+    int count(String? error) => rs.where((r) => r['error'] == error).length;
+    stdout.writeln(
+      '${'$steps'.padLeft(5)}  ${'${rs.length}'.padLeft(8)}  '
+      '${'${count(null)}'.padLeft(5)}  '
+      '${'${count('arithmetic')}'.padLeft(10)}  '
+      '${'${count('setup')}'.padLeft(5)}  '
+      '${'${count('noAnswer')}'.padLeft(9)}',
+    );
+  }
+}
