@@ -75,13 +75,9 @@ final class WordProblem {
           if (divisors.isEmpty) continue;
           final k = divisors[random.nextInt(divisors.length)];
           stock ~/= k;
-          // Splitting "among branches" and keeping "one share" left the
-          // models unsure whether the stock was the share or the rest;
-          // saying where the other shares go settles it.
           sentence =
-              'Then ${place.$2} divides the $plural into $k equal shares, '
-              'keeps one share and gives the other '
-              '${k == 2 ? 'share' : '${k - 1}'} away.';
+              'Then ${place.$2} splits the $plural equally among $k '
+              'branches and keeps one share.';
       }
       sentences.add(sentence);
       made++;
