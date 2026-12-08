@@ -36,6 +36,7 @@ export 'src/audio_synthesis.dart'
         AudioSynthesizer,
         encodeSpeechWav,
         renderAudioTtsPrompt;
+export 'src/calculator.dart';
 export 'src/chat_session.dart'
     show ChatSession, ChatTurn, ContextLengthExceeded;
 export 'src/local_model.dart'
