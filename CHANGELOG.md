@@ -20,7 +20,8 @@
 - `Calculator` (exported) evaluates the arithmetic expression that ends
   a line; `Calculator.complete` writes its result as a `send` `insert`.
 - Lab: `tool/word_problem_canary.dart` grades answers and calculations
-  on generated word problems, with or without thinking and a calculator.
+  on generated word problems, with or without thinking and a calculator,
+  and can vote over several replies (`--votes`).
   With thinking and a 4,096-token budget, Qwen3-1.7B answered 55 of 60
   right with the calculator and 52 without; 0.6B about half.
 
