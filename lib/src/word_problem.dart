@@ -111,22 +111,29 @@ final class WordProblem {
     ('marbles', 'marble'),
   ];
 
-  /// The user message: the problem and a worked example of how to write
-  /// the work (small models copy a bare example line such as `345 + 120 =
-  /// 465` into their answer). The form is asked for with or without a
-  /// calculator, so that the calculator alone differs between runs.
-  String get prompt =>
+  /// The user message: the problem and how to write the work. The form
+  /// is asked for with or without a calculator, so that the calculator
+  /// alone differs between runs. With [example], a worked example shows
+  /// the form, which non-thinking small models need: they copy a bare
+  /// example line such as `345 + 120 = 465` into their answer. Without
+  /// it the form is only described, since reasoning cut short by a
+  /// thinking budget tends to answer the example first.
+  String prompt({bool example = true}) =>
       'Solve the problem step by step. Write each calculation on its own '
       'line as an expression, an equals sign and its result, and end with '
-      '"Answer:" and the number, as in this example.\n\n'
+      '"Answer:" and the number${example ? ', as in this example' : ''}.'
+      '\n\n'
+      '${example ? _example : ''}'
+      'Problem: $text';
+
+  static const _example =
       'Example problem: A shop has 120 pens. Then the shop sells 45 of '
       'them. Then the shop buys 3 boxes with 12 pens in each box. How many '
       'pens does the shop have now?\n'
       '120 - 45 = 75\n'
       '3 * 12 = 36\n'
       '75 + 36 = 111\n'
-      'Answer: 111\n\n'
-      'Problem: $text';
+      'Answer: 111\n\n';
 
   static final _answer = RegExp(r'Answer:\**\s*\$?\s*(-?[\d,]+(?:\.\d+)?)');
   static final _anyNumber = RegExp(r'-?\d[\d,]*(?:\.\d+)?');

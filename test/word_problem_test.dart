@@ -38,5 +38,13 @@ void main() {
         isTrue,
       );
     });
+
+    test('the prompt shows the worked example only when asked', () {
+      final p = WordProblem(3, seed: 2);
+      expect(p.prompt(), contains('Answer: 111'));
+      expect(p.prompt(), endsWith(p.text));
+      expect(p.prompt(example: false), isNot(contains('111')));
+      expect(p.prompt(example: false), endsWith(p.text));
+    });
   });
 }

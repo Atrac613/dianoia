@@ -8,13 +8,15 @@
 ///        `[--steps=2,4,6,8] [--problems=20] [--seed=1]`
 ///        `[--temperature=0.7] [--top-k=20] [--top-p=0.8]`
 ///        `[--thinking=off|on] [--budget=N] [--guard=off|on]`
-///        `[--calculator=off|on]`
+///        `[--calculator=off|on] [--example=on|off]`
 ///        `[--out=words.jsonl] [--keep-text=off|on]`
 ///
 /// For each length in --steps it solves --problems problems, seeds from
 /// --seed up, so that runs with and without --calculator see the same
 /// problems. --budget and --guard bound the reasoning as
-/// ChatSession.thinkingBudget and repetitionGuard do. Each problem prints a line and, with --out, appends a JSON
+/// ChatSession.thinkingBudget and repetitionGuard do. --example=off
+/// describes the form of the work without a worked example
+/// (WordProblem.prompt). Each problem prints a line and, with --out, appends a JSON
 /// record; Ctrl-C ends after the problem in progress and prints a summary
 /// per length.
 library;
@@ -30,7 +32,7 @@ const _usage =
     '[--backend=auto|cpu|gpu] [--context=N] [--steps=2,4,6,8] '
     '[--problems=20] [--seed=1] [--temperature=0.7] [--top-k=20] '
     '[--top-p=0.8] [--thinking=off|on] [--budget=N] [--guard=off|on] '
-    '[--calculator=off|on] '
+    '[--calculator=off|on] [--example=on|off] '
     '[--out=words.jsonl] [--keep-text=off|on]';
 
 Never _fail(String message) {
@@ -64,6 +66,7 @@ Future<void> main(List<String> args) async {
     'budget',
     'guard',
     'calculator',
+    'example',
     'out',
     'keep-text',
   };
@@ -101,6 +104,7 @@ Future<void> main(List<String> args) async {
       : parse('budget', '', int.tryParse);
   final guard = flag('guard') ? const RepetitionGuard() : null;
   final calculator = flag('calculator');
+  final example = options['example'] == null || flag('example');
   final out = options['out'] == null ? null : File(options['out']!);
   final keepText = flag('keep-text');
 
@@ -126,6 +130,7 @@ Future<void> main(List<String> args) async {
     'budget': budget,
     'guard': guard != null,
     'calculator': calculator,
+    'example': example,
   };
   stdout.writeln(
     'settings: ${settings.entries.map((e) => '${e.key}=${e.value}').join(' ')}',
@@ -157,7 +162,7 @@ Future<void> main(List<String> args) async {
       );
       final sw = Stopwatch()..start();
       final turn = await session.send(
-        {'role': 'user', 'content': problem.prompt},
+        {'role': 'user', 'content': problem.prompt(example: example)},
         insert: calculator ? Calculator.complete : null,
         onText: (text) async {
           // Let Ctrl-C through once a line (see reasoning_canary.dart).
