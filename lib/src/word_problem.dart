@@ -26,7 +26,11 @@ enum WordProblemError {
 }
 
 final class WordProblem {
-  WordProblem(this.steps, {required this.seed}) : assert(steps > 0) {
+  /// With [shares] off, no step splits the stock among branches: models
+  /// misread that step more than any other (docs/long_reasoning.md), so
+  /// leaving it out shows what length alone does.
+  WordProblem(this.steps, {required this.seed, this.shares = true})
+    : assert(steps > 0) {
     final random = math.Random(seed * 7919 + steps);
     final place = _places[random.nextInt(_places.length)];
     final (plural, singular) = _goods[random.nextInt(_goods.length)];
@@ -68,6 +72,7 @@ final class WordProblem {
           sentence =
               'Then the number of $plural ${k == 2 ? 'doubles' : 'triples'}.';
         default:
+          if (!shares) continue;
           final divisors = [
             for (var k = 2; k <= 9; k++)
               if (stock % k == 0) k,
@@ -82,17 +87,33 @@ final class WordProblem {
       sentences.add(sentence);
       made++;
     }
-    text =
-        '${sentences.join(' ')} How many $plural does ${place.$2} have '
-        'now? Count each $singular.';
+    question =
+        'How many $plural does ${place.$2} have now? Count each '
+        '$singular.';
+    this.sentences = List.unmodifiable(sentences);
+    text = '${sentences.join(' ')} $question';
     answer = stock;
   }
 
   final int steps;
   final int seed;
+  final bool shares;
 
   /// The problem, one sentence a change.
   late final String text;
+
+  /// The sentences of [text] before its question: the starting stock,
+  /// then one a change.
+  late final List<String> sentences;
+  late final String question;
+
+  /// [text] one sentence a line, the changes numbered from 1:
+  /// `Start: …`, `1: Then …`, …, `Question: …`.
+  String get numberedText => [
+    'Start: ${sentences.first}',
+    for (var i = 1; i < sentences.length; i++) '$i: ${sentences[i]}',
+    'Question: $question',
+  ].join('\n');
   late final int answer;
 
   static const _places = [
@@ -118,13 +139,32 @@ final class WordProblem {
   /// example line such as `345 + 120 = 465` into their answer. Without
   /// it the form is only described, since reasoning cut short by a
   /// thinking budget tends to answer the example first.
-  String prompt({bool example = true}) =>
-      'Solve the problem step by step. Write each calculation on its own '
-      'line as an expression, an equals sign and its result, and end with '
-      '"Answer:" and the number${example ? ', as in this example' : ''}.'
-      '\n\n'
-      '${example ? _example : ''}'
-      'Problem: $text';
+  ///
+  /// With [numbered], the problem comes one numbered sentence a line
+  /// ([numberedText]) and the work is asked for one line a sentence,
+  /// starting with its number, so that the model can see which sentence
+  /// it is on, as numbering the inputs did for the running sum. The
+  /// worked example is not numbered, so the two do not go together.
+  String prompt({bool example = true, bool numbered = false}) {
+    if (numbered && example) {
+      throw ArgumentError('a numbered prompt has no worked example');
+    }
+    if (numbered) {
+      return 'Solve the problem one numbered sentence at a time. For each '
+          'sentence write one line that starts with its number, then the '
+          'calculation from the count before it, an equals sign and the '
+          'new count, as in "3: 1186 - 6 * 30 = 1006". End with "Answer:" '
+          'and the number.\n\n'
+          'Problem:\n$numberedText';
+    }
+    return 'Solve the problem step by step. Write each calculation on its '
+        'own line as an expression, an equals sign and its result, and end '
+        'with "Answer:" and the number'
+        '${example ? ', as in this example' : ''}.'
+        '\n\n'
+        '${example ? _example : ''}'
+        'Problem: $text';
+  }
 
   static const _example =
       'Example problem: A shop has 120 pens. Then the shop sells 45 of '
