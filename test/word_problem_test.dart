@@ -46,5 +46,14 @@ void main() {
       expect(p.prompt(example: false), isNot(contains('111')));
       expect(p.prompt(example: false), endsWith(p.text));
     });
+
+    test('majority keeps the commonest answer, ties to the first', () {
+      expect(WordProblem.majority([3, 5, 5, null, 3, 5]), 5);
+      // 2 reaches two votes before 7 does.
+      expect(WordProblem.majority([7, 2, 2, 7]), 2);
+      expect(WordProblem.majority([4, null]), 4);
+      expect(WordProblem.majority([null, null]), isNull);
+      expect(WordProblem.majority([]), isNull);
+    });
   });
 }

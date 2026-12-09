@@ -108,8 +108,9 @@ result` the reply writes. A wrong answer is counted as `arithmetic` when
 any calculation was wrong, `setup` when all were right, and `noAnswer`
 when no number came out. `--example=on` (the default) adds a worked
 example problem to the prompt, `--calculator=on` writes results through
-`Calculator.complete`, and `--thinking=on --budget=… --guard=on` lets
-the model reason first.
+`Calculator.complete`, `--thinking=on --budget=… --guard=on` lets
+the model reason first, and `--votes=N` solves each problem N times and
+grades the commonest answer too.
 
 ```bash
 dart run tool/word_problem_canary.dart <bundle> --context=8160 \
@@ -167,12 +168,50 @@ What the runs show:
   which mattered; the cuts falling by half points to the budget.
 - **The calculator removes wrong calculations, not wrong answers.** Every
   run with it wrote at most two wrong results, but it gained only a few
-  answers: what is left is misreading the problem (`setup`), for example
-  taking "ships out" as an addition or "keeps one share" as dividing and
-  adding one, and reasoning that never finished.
+  answers: what is left is misreading the problem (`setup`) and reasoning
+  that never finished.
 - With 15 problems a length, a difference of two or so in a cell is
   noise.
 
 On word problems, a calculator helps only once the model reliably knows
 what to calculate; until then, reasoning time is worth more than
 arithmetic.
+
+### One sentence decides most misreadings
+
+At 4,096 tokens with the calculator, 1.7B answered every one of the 31
+problems without a sharing step right. All its wrong answers came from
+"splits the … equally among k branches and keeps one share": it kept
+the whole stock, or took one share away from it. Rewording the step as
+"divides the … into k equal shares, keeps one share and gives the other
+k − 1 away" made it worse, 15 of 29 problems with such a step right
+against 24: told where the other shares go, the model more often kept
+counting them ("the total remains the same"). The canary keeps the first
+wording. On these problems, then, `setup` errors measure how a sentence
+reads to the model as much as how well it reasons, and one wording moves
+nine answers in sixty.
+
+### Voting
+
+Self-consistency samples several replies and keeps the commonest answer.
+0.6B solved each problem five times (thinking 4,096, calculator, no
+example); its first replies reproduced the single run above exactly.
+
+| Answers kept | N=2 | N=4 | N=6 | N=8 | Right | Time |
+|---|---|---|---|---|---|---|
+| 0.6B, first reply | 10 | 6 | 3 | 12 | 31 | 15 min |
+| 0.6B, majority of 3 | 11 | 8 | 5 | 11 | 35 | about 58 min |
+| 0.6B, majority of 5 | 11 | 9 | 6 | 11 | 37 | 97 min |
+| 0.6B, any of 5 right | 13 | 13 | 9 | 13 | 48 | |
+| 1.7B, one reply | 14 | 14 | 14 | 13 | 55 | 31 min |
+
+- **Voting helps a little.** Five votes gained 6 answers, mostly on
+  problems with a sharing step (7 to 11 of 29); keeping only replies
+  that closed their reasoning themselves changed nothing.
+- **The bigger model is the better buy.** One 1.7B reply took a third of
+  the time of five 0.6B replies and got 18 more answers right. A
+  misreading 0.6B is sure of wins the vote as a confident sum does a
+  retry.
+- **The right answer is often there.** In 48 problems at least one of
+  the five replies was right, so a check that could tell a right reply
+  from a wrong one would be worth far more than counting votes.

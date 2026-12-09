@@ -139,6 +139,21 @@ final class WordProblem {
   static final _anyNumber = RegExp(r'-?\d[\d,]*(?:\.\d+)?');
   static final _result = RegExp(r'^\s*\$?\s*(-?[\d,]+(?:\.\d+)?)');
 
+  /// The answer given most often among [answers], for self-consistency:
+  /// solve a problem several times and keep the commonest answer. A tie
+  /// goes to the answer that reached the count first; replies with no
+  /// answer (null) do not vote. Null when no reply gave one.
+  static num? majority(Iterable<num?> answers) {
+    final counts = <num, int>{};
+    num? best;
+    for (final answer in answers) {
+      if (answer == null) continue;
+      final count = counts[answer] = (counts[answer] ?? 0) + 1;
+      if (best == null || count > counts[best]!) best = answer;
+    }
+    return best;
+  }
+
   /// Grades a whole reply.
   WordProblemGrade grade(String reply) {
     final text = reply.contains('</think>')
