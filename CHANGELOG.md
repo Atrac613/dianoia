@@ -24,6 +24,10 @@
   and can vote over several replies (`--votes`).
   With thinking and a 4,096-token budget, Qwen3-1.7B answered 55 of 60
   right with the calculator and 52 without; 0.6B about half.
+  `--numbered=on` shows the problem one numbered sentence a line and asks
+  for a line a sentence; `--shares=off` leaves out the sharing step. On
+  12 to 32 steps, numbering took 1.7B from 25 to 38 of 60, and from 34 to
+  55 without sharing steps.
 
 ## 0.6.0
 
