@@ -144,7 +144,10 @@ final class WordProblem {
   /// ([numberedText]) and the work is asked for one line a sentence,
   /// starting with its number, so that the model can see which sentence
   /// it is on, as numbering the inputs did for the running sum. The
-  /// worked example is not numbered, so the two do not go together.
+  /// worked example is not numbered, so the two do not go together. The
+  /// sample line is tied to a sentence of another problem: a bare sample
+  /// line was copied into replies as if it were part of this problem, and
+  /// describing the line without any sample broke the form instead.
   String prompt({bool example = true, bool numbered = false}) {
     if (numbered && example) {
       throw ArgumentError('a numbered prompt has no worked example');
@@ -153,8 +156,10 @@ final class WordProblem {
       return 'Solve the problem one numbered sentence at a time. For each '
           'sentence write one line that starts with its number, then the '
           'calculation from the count before it, an equals sign and the '
-          'new count, as in "3: 1186 - 6 * 30 = 1006". End with "Answer:" '
-          'and the number.\n\n'
+          'new count. For example, if sentence 3 of another problem said '
+          '"Then the shop ships out 6 crates with 30 pens in each crate." '
+          'and the count before it was 1186, that line would be '
+          '"3: 1186 - 6 * 30 = 1006". End with "Answer:" and the number.\n\n'
           'Problem:\n$numberedText';
     }
     return 'Solve the problem step by step. Write each calculation on its '
