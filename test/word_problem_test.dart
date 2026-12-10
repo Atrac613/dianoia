@@ -47,6 +47,37 @@ void main() {
       expect(p.prompt(example: false), endsWith(p.text));
     });
 
+    test('a numbered prompt has a line a sentence and no example', () {
+      final p = WordProblem(3, seed: 2);
+      final lines = p.numberedText.split('\n');
+      expect(lines, hasLength(5));
+      expect(lines.first, 'Start: ${p.sentences.first}');
+      expect(lines[2], startsWith('2: Then '));
+      expect(lines.last, 'Question: ${p.question}');
+      expect(p.prompt(example: false, numbered: true), endsWith(lines.last));
+      expect(p.prompt(example: false, numbered: true), isNot(contains('111')));
+      expect(() => p.prompt(numbered: true), throwsArgumentError);
+    });
+
+    test('without shares no step splits the stock', () {
+      for (var seed = 1; seed <= 50; seed++) {
+        final p = WordProblem(16, seed: seed, shares: false);
+        expect(p.text, isNot(contains('branches')));
+        expect(RegExp(r'Then ').allMatches(p.text), hasLength(16));
+      }
+      // The default still splits now and then, as before.
+      expect(
+        [for (var seed = 1; seed <= 20; seed++) WordProblem(8, seed: seed).text]
+            .any((t) => t.contains('keeps one share')),
+        isTrue,
+      );
+    });
+
+    test('a numbered line reads as its calculation', () {
+      expect(Calculator.complete('1: 920 + 7 * 38 ='), ' 1186');
+      expect(Calculator.complete('12: 1186 - 6 * 30 ='), ' 1006');
+    });
+
     test('majority keeps the commonest answer, ties to the first', () {
       expect(WordProblem.majority([3, 5, 5, null, 3, 5]), 5);
       // 2 reaches two votes before 7 does.

@@ -9,6 +9,7 @@
 ///        `[--temperature=0.7] [--top-k=20] [--top-p=0.8]`
 ///        `[--thinking=off|on] [--budget=N] [--guard=off|on]`
 ///        `[--calculator=off|on] [--example=on|off] [--votes=1]`
+///        `[--numbered=off|on] [--shares=on|off]`
 ///        `[--out=words.jsonl] [--keep-text=off|on]`
 ///
 /// For each length in --steps it solves --problems problems, seeds from
@@ -16,7 +17,10 @@
 /// problems. --budget and --guard bound the reasoning as
 /// ChatSession.thinkingBudget and repetitionGuard do. --example=off
 /// describes the form of the work without a worked example
-/// (WordProblem.prompt). --votes=N solves each problem N times with
+/// (WordProblem.prompt). --numbered=on gives the problem one numbered
+/// sentence a line and asks for one numbered line a sentence (no worked
+/// example then); --shares=off leaves out the step that splits the
+/// stock among branches. --votes=N solves each problem N times with
 /// different seeds and also grades the commonest answer
 /// (WordProblem.majority); the first vote samples as a run without
 /// --votes does, and a problem whose replies were cut short by Ctrl-C
@@ -37,6 +41,7 @@ const _usage =
     '[--problems=20] [--seed=1] [--temperature=0.7] [--top-k=20] '
     '[--top-p=0.8] [--thinking=off|on] [--budget=N] [--guard=off|on] '
     '[--calculator=off|on] [--example=on|off] [--votes=1] '
+    '[--numbered=off|on] [--shares=on|off] '
     '[--out=words.jsonl] [--keep-text=off|on]';
 
 Never _fail(String message) {
@@ -72,6 +77,8 @@ Future<void> main(List<String> args) async {
     'calculator',
     'example',
     'votes',
+    'numbered',
+    'shares',
     'out',
     'keep-text',
   };
@@ -113,7 +120,10 @@ Future<void> main(List<String> args) async {
       : parse('budget', '', int.tryParse);
   final guard = flag('guard') ? const RepetitionGuard() : null;
   final calculator = flag('calculator');
-  final example = options['example'] == null || flag('example');
+  final numbered = flag('numbered');
+  final shares = options['shares'] == null || flag('shares');
+  final example = options['example'] == null ? !numbered : flag('example');
+  if (numbered && example) _fail('--numbered=on takes no worked example');
   final votes = parse('votes', '1', (s) {
     final n = int.tryParse(s);
     return n == null || n < 1 ? null : n;
@@ -145,6 +155,8 @@ Future<void> main(List<String> args) async {
     'calculator': calculator,
     'example': example,
     'votes': votes,
+    'numbered': numbered,
+    'shares': shares,
   };
   stdout.writeln(
     'settings: ${settings.entries.map((e) => '${e.key}=${e.value}').join(' ')}',
@@ -161,7 +173,7 @@ Future<void> main(List<String> args) async {
   for (final steps in ladder) {
     for (var seed = firstSeed; seed < firstSeed + problems; seed++) {
       if (stopping) break;
-      final problem = WordProblem(steps, seed: seed);
+      final problem = WordProblem(steps, seed: seed, shares: shares);
       final given = <num?>[];
       var interrupted = false;
       for (var vote = 0; vote < votes && !stopping; vote++) {
@@ -180,7 +192,10 @@ Future<void> main(List<String> args) async {
         );
         final sw = Stopwatch()..start();
         final turn = await session.send(
-          {'role': 'user', 'content': problem.prompt(example: example)},
+          {
+            'role': 'user',
+            'content': problem.prompt(example: example, numbered: numbered),
+          },
           insert: calculator ? Calculator.complete : null,
           onText: (text) async {
             // Let Ctrl-C through once a line (see reasoning_canary.dart).

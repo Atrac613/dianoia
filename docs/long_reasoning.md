@@ -110,7 +110,8 @@ when no number came out. `--example=on` (the default) adds a worked
 example problem to the prompt, `--calculator=on` writes results through
 `Calculator.complete`, `--thinking=on --budget=… --guard=on` lets
 the model reason first, and `--votes=N` solves each problem N times and
-grades the commonest answer too.
+grades the commonest answer too. `--numbered=on` and `--shares=off` are
+described under long problems below.
 
 ```bash
 dart run tool/word_problem_canary.dart <bundle> --context=8160 \
@@ -215,3 +216,47 @@ example); its first replies reproduced the single run above exactly.
 - **The right answer is often there.** In 48 problems at least one of
   the five replies was right, so a check that could tell a right reply
   from a wrong one would be worth far more than counting votes.
+
+### Long problems and numbered sentences
+
+At 12 to 32 steps, 1.7B (thinking 4,096, calculator, no example) fell
+to 25 of 60, and most replies ran into the budget. Two kinds of error
+joined the misread sharing step: sentences skipped, and replies that
+gave an answer without writing any work. Leaving the sharing step out
+(`--shares=off`) separates length from that sentence; `--numbered=on`
+shows the problem one numbered sentence a line (`Start:`, `1:`, `2:`,
+…, `Question:`) and asks for one line a sentence that starts with its
+number, such as `3: 1186 - 6 * 30 = 1006`. The calculator reads the
+expression after the colon. Same problems in every row:
+
+| 1.7B, thinking 4,096, calculator | N=12 | N=16 | N=24 | N=32 | Right | Cut | Mean tokens |
+|---|---|---|---|---|---|---|---|
+| Sharing steps | 9 | 8 | 2 | 6 | 25 | 35 | 4,473 |
+| Sharing steps, numbered | 11 | 10 | 10 | 7 | 38 | 9 | 3,060 |
+| No sharing steps | 13 | 10 | 5 | 6 | 34 | 18 | 3,420 |
+| No sharing steps, numbered | 15 | 14 | 11 | 15 | 55 | 0 | 2,033 |
+
+- **Length alone breaks the model.** Without the sharing step, 1.7B
+  still got only 11 of 30 at 24 and 32 steps; half of those replies were
+  cut at the budget, and seven gave no work at all.
+- **Numbering fixes it.** One short line a sentence keeps the model on
+  its place and keeps the reasoning short: no reply was cut, tokens and
+  time fell by about 40 percent, and 55 to 57 of 60 came out right
+  across three runs. The few left were a line number off by one or two,
+  which made the model drop or skip a sentence.
+- **The sharing step is what is left.** With it, numbering gained 13
+  answers, but 19 of the 22 still wrong went wrong first at a sharing
+  step: the stock kept (`922 = 922`), one share given away
+  (`597 - 597 / 3`), or one taken off (`2022 - 1`). Numbering stops a
+  model losing its place, not misreading a sentence.
+
+How the sample line is shown matters. With the bare sample
+`"3: 1186 - 6 * 30 = 1006"`, five replies with sharing steps copied it
+into their own third line, and all five were wrong; the sample with
+numbers fixes the form, and the model took it for part of the problem.
+Describing the line in words instead left the copies out but broke the
+form: 34 to 45 of 60 replies wrote lists such as `1: 849, 849, 849 +
+150`, which the calculator cannot complete, and the right answers did not
+move (32 and 56). Tying the sample to a sentence of another problem
+("if sentence 3 of another problem said … that line would be …") kept
+both the form and the problem apart, and is what the table shows.
