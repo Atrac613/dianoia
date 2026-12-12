@@ -10,7 +10,7 @@
 ///        `[--thinking=off|on] [--budget=N] [--guard=off|on]`
 ///        `[--calculator=off|on] [--example=on|off] [--votes=1]`
 ///        `[--numbered=off|on] [--shares=on|off] [--check=off|on]`
-///        `[--retries=4]`
+///        `[--retries=4] [--attempts=1]`
 ///        `[--out=words.jsonl] [--keep-text=off|on]`
 ///
 /// For each length in --steps it solves --problems problems, seeds from
@@ -24,7 +24,11 @@
 /// stock among branches. --check=on (with --numbered=on) checks each
 /// numbered line of the answer as it ends (WordProblem.checkNumberedLine)
 /// and has a rejected one sampled again, up to --retries times
-/// (ChatSession.send's checkLine). --votes=N solves each problem N times with
+/// (ChatSession.send's checkLine). --attempts=N (with --check=on) solves
+/// a problem again from the start, with the seed the next vote would
+/// have, when its reply stopped on a line it could not get past, up to N
+/// replies in all; the last reply is graded, with the tokens and time of
+/// all of them. --votes=N solves each problem N times with
 /// different seeds and also grades the commonest answer
 /// (WordProblem.majority); the first vote samples as a run without
 /// --votes does, and a problem whose replies were cut short by Ctrl-C
@@ -36,6 +40,7 @@ library;
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' as math;
 
 import 'package:dianoia/lab.dart';
 
@@ -46,6 +51,7 @@ const _usage =
     '[--top-p=0.8] [--thinking=off|on] [--budget=N] [--guard=off|on] '
     '[--calculator=off|on] [--example=on|off] [--votes=1] '
     '[--numbered=off|on] [--shares=on|off] [--check=off|on] [--retries=4] '
+    '[--attempts=1] '
     '[--out=words.jsonl] [--keep-text=off|on]';
 
 Never _fail(String message) {
@@ -85,6 +91,7 @@ Future<void> main(List<String> args) async {
     'shares',
     'check',
     'retries',
+    'attempts',
     'out',
     'keep-text',
   };
@@ -140,6 +147,12 @@ Future<void> main(List<String> args) async {
     final n = int.tryParse(s);
     return n == null || n < 1 ? null : n;
   });
+  final attempts = parse('attempts', '1', (s) {
+    final n = int.tryParse(s);
+    return n == null || n < 1 ? null : n;
+  });
+  if (attempts > 1 && !check) _fail('--attempts needs --check=on');
+  if (attempts > 1 && votes > 1) _fail('--attempts and --votes do not mix');
   final out = options['out'] == null ? null : File(options['out']!);
   final keepText = flag('keep-text');
 
@@ -171,6 +184,7 @@ Future<void> main(List<String> args) async {
     'shares': shares,
     'check': check,
     if (check) 'retries': retries,
+    if (check) 'attempts': attempts,
   };
   stdout.writeln(
     'settings: ${settings.entries.map((e) => '${e.key}=${e.value}').join(' ')}',
@@ -191,45 +205,58 @@ Future<void> main(List<String> args) async {
       final given = <num?>[];
       var interrupted = false;
       for (var vote = 0; vote < votes && !stopping; vote++) {
-        final session = model.chat(
-          maxNewTokens: model.contextLength,
-          sampling: SamplingParams(
-            temperature: temperature,
-            topK: topK,
-            topP: topP,
-            // A stride apart from ChatSession's retry seeds (7919).
-            seed: seed * 1000 + steps + 104729 * vote,
-          ),
-          enableThinking: thinking,
-          thinkingBudget: budget,
-          repetitionGuard: guard,
-        );
         final sw = Stopwatch()..start();
-        final turn = await session.send(
-          {
-            'role': 'user',
-            'content': problem.prompt(example: example, numbered: numbered),
-          },
-          insert: calculator ? Calculator.complete : null,
-          // Lines in the reasoning pass; the answer's are checked.
-          checkLine: check
-              ? (reply) {
-                  final end = reply.lastIndexOf('</think>');
-                  if (thinking && end < 0) return true;
-                  return problem.checkNumberedLine(
-                    end < 0 ? reply : reply.substring(end + 8),
-                  );
-                }
-              : null,
-          lineRetries: retries,
-          onText: (text) async {
-            // Let Ctrl-C through once a line (see reasoning_canary.dart).
-            if (text.endsWith('\n')) {
-              await Future<void>.delayed(Duration.zero);
-            }
-            return !stopping;
-          },
-        );
+        late ChatTurn turn;
+        var attempt = 0;
+        var generated = 0;
+        var inserted = 0;
+        var rejectedLines = 0;
+        // A reply that stops on a line it cannot get past starts over.
+        for (; attempt < attempts; attempt++) {
+          final session = model.chat(
+            maxNewTokens: model.contextLength,
+            sampling: SamplingParams(
+              temperature: temperature,
+              topK: topK,
+              topP: topP,
+              // A stride apart from ChatSession's retry seeds (7919).
+              seed: seed * 1000 + steps + 104729 * (vote + attempt),
+            ),
+            enableThinking: thinking,
+            thinkingBudget: budget,
+            repetitionGuard: guard,
+          );
+          turn = await session.send(
+            {
+              'role': 'user',
+              'content': problem.prompt(example: example, numbered: numbered),
+            },
+            insert: calculator ? Calculator.complete : null,
+            // Lines in the reasoning pass; the answer's are checked.
+            checkLine: check
+                ? (reply) {
+                    final end = reply.lastIndexOf('</think>');
+                    if (thinking && end < 0) return true;
+                    return problem.checkNumberedLine(
+                      end < 0 ? reply : reply.substring(end + 8),
+                    );
+                  }
+                : null,
+            lineRetries: retries,
+            onText: (text) async {
+              // Let Ctrl-C through once a line (see reasoning_canary.dart).
+              if (text.endsWith('\n')) {
+                await Future<void>.delayed(Duration.zero);
+              }
+              return !stopping;
+            },
+          );
+          generated += turn.generatedTokens;
+          inserted += turn.insertedTokens;
+          rejectedLines += turn.rejectedLines;
+          if (!turn.stoppedOnCheck || stopping) break;
+        }
+        attempt = math.min(attempt + 1, attempts);
         final seconds = sw.elapsedMicroseconds / 1e6;
         final grade = problem.grade(turn.text);
         given.add(grade.given);
@@ -240,8 +267,9 @@ Future<void> main(List<String> args) async {
           '${grade.given} (${problem.answer})  '
           '${grade.calculations - grade.wrongCalculations}/'
           '${grade.calculations} calculations right  '
-          '${turn.generatedTokens} tok  ${seconds.toStringAsFixed(1)} s'
-          '${check ? '  ↺${turn.rejectedLines}' : ''}'
+          '$generated tok  ${seconds.toStringAsFixed(1)} s'
+          '${check ? '  ↺$rejectedLines' : ''}'
+          '${attempts > 1 ? '  ×$attempt' : ''}'
           '${turn.stoppedOnCheck ? '  stopped on check' : ''}'
           '${grade.error == null ? '' : '  ${grade.error!.name}'}',
         );
@@ -255,10 +283,11 @@ Future<void> main(List<String> args) async {
           ...grade.toJson(),
           'interrupted': stopping,
           'prompt_tokens': turn.promptTokens,
-          'generated_tokens': turn.generatedTokens,
-          'inserted_tokens': turn.insertedTokens,
+          'generated_tokens': generated,
+          'inserted_tokens': inserted,
           'thinking_cut': turn.thinkingCut,
-          'rejected_lines': turn.rejectedLines,
+          'rejected_lines': rejectedLines,
+          'attempts': attempt,
           'stopped_on_check': turn.stoppedOnCheck,
           'seconds': seconds,
           if (keepText) 'problem': problem.text,
