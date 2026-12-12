@@ -199,6 +199,91 @@ final class WordProblem {
     return best;
   }
 
+  static final _numberedLine = RegExp(r'^\s*\**(\d+)\**\s*:\s*(.*)$');
+  static final _plainNumber = RegExp(r'\d[\d,]*(?:\.\d+)?');
+
+  static num? _parse(String number) => num.tryParse(number.replaceAll(',', ''));
+
+  /// The numbers a line for sentence [k] may use besides the count before
+  /// it: those written in the sentence, 2 when it doubles the stock and 3
+  /// when it triples it, and their products (`9 * 56` written as 504).
+  Set<num> _sentenceNumbers(int k) {
+    final sentence = sentences[k];
+    final numbers = [
+      for (final m in _plainNumber.allMatches(sentence)) _parse(m.group(0)!)!,
+      if (sentence.contains('doubles')) 2,
+      if (sentence.contains('triples')) 3,
+    ];
+    return {
+      ...numbers,
+      for (var i = 0; i < numbers.length; i++)
+        for (var j = i + 1; j < numbers.length; j++) numbers[i] * numbers[j],
+    };
+  }
+
+  /// The count a numbered line ends with: the number after its last `=`.
+  static num? _lineResult(String body) {
+    final at = body.lastIndexOf('=');
+    if (at < 0) return null;
+    final m = _plainNumber.firstMatch(body.substring(at + 1));
+    return m == null ? null : _parse(m.group(0)!);
+  }
+
+  /// Checks the line [answer] ends with, for [ChatSession.send]'s
+  /// `checkLine` on a [numbered] prompt. [answer] is the answer part of
+  /// the reply so far (after `</think>` with thinking), up to and
+  /// including the newline of the line to check.
+  ///
+  /// It needs only the problem, not its answer. A line `k: …` passes when
+  /// k follows the numbered line before it (1 for the first), its
+  /// calculation starts from the count that line ended with (the starting
+  /// stock for 1), every other number in it comes from sentence k (2 for
+  /// doubles, 3 for triples, or a product of two of them), there is at
+  /// least one, and an `=` gives the new count; of calculations joined by
+  /// `;` the last counts. An `Answer:` after numbered lines passes when the last of
+  /// them was the last sentence and the answer is its count. Other lines
+  /// pass. This rejects a skipped or repeated sentence, a sentence left
+  /// out of the calculation (`922 = 922`) and a number from nowhere
+  /// (`2022 - 1`), but not every misreading.
+  bool checkNumberedLine(String answer) {
+    final lines = answer.split('\n');
+    if (lines.length < 2) return true;
+    final line = lines[lines.length - 2];
+    // The numbered line before this one, and the count it ended with.
+    int? lastK;
+    num? lastCount;
+    for (final earlier in lines.take(lines.length - 2)) {
+      final m = _numberedLine.firstMatch(earlier);
+      if (m == null) continue;
+      lastK = int.parse(m.group(1)!);
+      lastCount = _lineResult(m.group(2)!);
+    }
+    final answerMatch = _answer.firstMatch(line);
+    if (answerMatch != null && !_numberedLine.hasMatch(line)) {
+      if (lastK == null) return true;
+      return lastK == sentences.length - 1 &&
+          _parse(answerMatch.group(1)!) == lastCount;
+    }
+    final m = _numberedLine.firstMatch(line);
+    if (m == null) return true;
+    final k = int.parse(m.group(1)!);
+    if (k < 1 || k >= sentences.length || k != (lastK ?? 0) + 1) return false;
+    final before = lastK == null
+        ? _parse(_plainNumber.firstMatch(sentences.first)!.group(0)!)
+        : lastCount;
+    // Of `5 * 56 = 280; 2369 + 280 = 2649`, the last calculation counts.
+    final body = m.group(2)!.split(';').last;
+    final equals = body.indexOf('=');
+    if (equals < 0 || _lineResult(body) == null) return false;
+    final used = [
+      for (final n in _plainNumber.allMatches(body.substring(0, equals)))
+        _parse(n.group(0)!),
+    ];
+    if (used.length < 2 || used.first != before) return false;
+    final allowed = _sentenceNumbers(k);
+    return used.skip(1).every(allowed.contains);
+  }
+
   /// Grades a whole reply.
   WordProblemGrade grade(String reply) {
     final text = reply.contains('</think>')
