@@ -1,6 +1,7 @@
 // GPU attention split by blocks of keys (attention_split, attention_merge)
 // against the whole kernel, through a Qwen3 model deep enough into its cache
-// to split. Point DIANOIA_QWEN3_DIR at a Qwen3 bundle holding its Q8 cache
+// to split, and past what the whole kernel holds in threadgroup memory,
+// where it attends by tiles of keys (attention_long). Point DIANOIA_QWEN3_DIR at a Qwen3 bundle holding its Q8 cache
 // (qwen3-q8.cache, written by `dianoia pack`) to run it.
 import 'dart:io';
 import 'dart:math' as math;
@@ -84,5 +85,56 @@ void main() {
       },
       skip: skip,
     );
+  }
+
+  for (final kv in KvCacheFormat.values) {
+    test('tiled attention past threadgroup memory matches the split, '
+        '${kv.name} cache', () async {
+      if (!NativeKernels.isLoaded) NativeKernels.load(null);
+      // 32 KB of threadgroup memory hold 8,160 scores.
+      const depth = 9000;
+      final model = await TextModel.load(
+        dir!,
+        maxSeq: depth + 64,
+        weights: WeightFormat.q8,
+        q8CachePath: cache,
+        gpu: true,
+        kvCache: kv,
+      );
+      final from = GpuForward.attentionSplitFrom;
+      try {
+        final prompt = [for (var i = 0; i < depth; i++) 1000 + (7 * i) % 9000];
+        for (var i = 0; i < depth; i += 256) {
+          await model.forward(
+            prompt.sublist(i, math.min(depth, i + 256)),
+            computeLogits: false,
+          );
+        }
+        Future<List<double>> logits(List<int> tokens) async {
+          await model.restorePromptPrefix([...prompt, 0]);
+          await model.forward(tokens);
+          return List.of(model.logits);
+        }
+
+        for (final tokens in [
+          [5000],
+          [5000, 5001, 5002],
+        ]) {
+          GpuForward.attentionSplitFrom = 0;
+          final tiled = await logits(tokens);
+          GpuForward.attentionSplitFrom = 512;
+          final split = await logits(tokens);
+          var worst = 0.0;
+          for (var i = 0; i < tiled.length; i++) {
+            worst = math.max(worst, (tiled[i] - split[i]).abs());
+          }
+          final tolerance = kv == KvCacheFormat.f16 ? 2e-3 : 1e-4;
+          expect(worst, lessThan(tolerance), reason: '$tokens');
+        }
+      } finally {
+        GpuForward.attentionSplitFrom = from;
+        await model.close();
+      }
+    }, skip: skip);
   }
 }
