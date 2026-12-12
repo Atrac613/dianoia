@@ -389,6 +389,9 @@ external void _f32ToF16(
 @Native<Int64 Function()>(symbol: 'lab_gpu_supports_f16', isLeaf: true)
 external int _supportsF16();
 
+@Native<Int64 Function()>(symbol: 'lab_gpu_long_attention', isLeaf: true)
+external int _longAttention();
+
 @Native<Void Function(Int64, Int64, Int64)>(
   symbol: 'lab_gpu_enc_swiglu',
   isLeaf: true,
@@ -553,9 +556,17 @@ final class GpuForward {
     if (config.convKernel > 16) {
       throw UnsupportedError('the GPU path implements conv kernels up to 16');
     }
-    // Attention keeps one score per key in threadgroup memory, next to the
-    // kernel's own 128 bytes of scratch.
-    if (maxSeq * 4 + 128 > _maxThreadgroupMemory()) {
+    // The whole attention kernel keeps one score per key in threadgroup
+    // memory, next to its own 128 bytes of scratch. Past that the library
+    // attends by tiles of keys, unless it is one from elsewhere (the lab's)
+    // that predates them.
+    final long =
+        (libPath == null ||
+            DynamicLibrary.open(
+              libPath,
+            ).providesSymbol('lab_gpu_long_attention')) &&
+        _longAttention() == 1;
+    if (!long && maxSeq * 4 + 128 > _maxThreadgroupMemory()) {
       throw ArgumentError('--max-seq=$maxSeq is too long for GPU attention');
     }
     // A GPU library from elsewhere (the lab's, for parity checks) may

@@ -1,0 +1,10 @@
+#version 460
+#include "common.glsl"
+
+// Tiled attention over a KV cache of halves (attention_long.glsl),
+// widened as read.
+#define KEYS Uvec2s
+#define VALUES Uints
+#define KEY4(i) halves4(p.keys.v[i])
+#define VALUE(i) half_at(p.values, i)
+#include "attention_long.glsl"
