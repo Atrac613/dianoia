@@ -9,7 +9,8 @@
 ///        `[--temperature=0.7] [--top-k=20] [--top-p=0.8]`
 ///        `[--thinking=off|on] [--budget=N] [--guard=off|on]`
 ///        `[--calculator=off|on] [--example=on|off] [--votes=1]`
-///        `[--numbered=off|on] [--shares=on|off]`
+///        `[--numbered=off|on] [--shares=on|off] [--check=off|on]`
+///        `[--retries=4]`
 ///        `[--out=words.jsonl] [--keep-text=off|on]`
 ///
 /// For each length in --steps it solves --problems problems, seeds from
@@ -20,7 +21,10 @@
 /// (WordProblem.prompt). --numbered=on gives the problem one numbered
 /// sentence a line and asks for one numbered line a sentence (no worked
 /// example then); --shares=off leaves out the step that splits the
-/// stock among branches. --votes=N solves each problem N times with
+/// stock among branches. --check=on (with --numbered=on) checks each
+/// numbered line of the answer as it ends (WordProblem.checkNumberedLine)
+/// and has a rejected one sampled again, up to --retries times
+/// (ChatSession.send's checkLine). --votes=N solves each problem N times with
 /// different seeds and also grades the commonest answer
 /// (WordProblem.majority); the first vote samples as a run without
 /// --votes does, and a problem whose replies were cut short by Ctrl-C
@@ -41,7 +45,7 @@ const _usage =
     '[--problems=20] [--seed=1] [--temperature=0.7] [--top-k=20] '
     '[--top-p=0.8] [--thinking=off|on] [--budget=N] [--guard=off|on] '
     '[--calculator=off|on] [--example=on|off] [--votes=1] '
-    '[--numbered=off|on] [--shares=on|off] '
+    '[--numbered=off|on] [--shares=on|off] [--check=off|on] [--retries=4] '
     '[--out=words.jsonl] [--keep-text=off|on]';
 
 Never _fail(String message) {
@@ -79,6 +83,8 @@ Future<void> main(List<String> args) async {
     'votes',
     'numbered',
     'shares',
+    'check',
+    'retries',
     'out',
     'keep-text',
   };
@@ -124,6 +130,12 @@ Future<void> main(List<String> args) async {
   final shares = options['shares'] == null || flag('shares');
   final example = options['example'] == null ? !numbered : flag('example');
   if (numbered && example) _fail('--numbered=on takes no worked example');
+  final check = flag('check');
+  if (check && !numbered) _fail('--check=on needs --numbered=on');
+  final retries = parse('retries', '4', (s) {
+    final n = int.tryParse(s);
+    return n == null || n < 0 ? null : n;
+  });
   final votes = parse('votes', '1', (s) {
     final n = int.tryParse(s);
     return n == null || n < 1 ? null : n;
@@ -157,6 +169,8 @@ Future<void> main(List<String> args) async {
     'votes': votes,
     'numbered': numbered,
     'shares': shares,
+    'check': check,
+    if (check) 'retries': retries,
   };
   stdout.writeln(
     'settings: ${settings.entries.map((e) => '${e.key}=${e.value}').join(' ')}',
@@ -197,6 +211,17 @@ Future<void> main(List<String> args) async {
             'content': problem.prompt(example: example, numbered: numbered),
           },
           insert: calculator ? Calculator.complete : null,
+          // Lines in the reasoning pass; the answer's are checked.
+          checkLine: check
+              ? (reply) {
+                  final end = reply.lastIndexOf('</think>');
+                  if (thinking && end < 0) return true;
+                  return problem.checkNumberedLine(
+                    end < 0 ? reply : reply.substring(end + 8),
+                  );
+                }
+              : null,
+          lineRetries: retries,
           onText: (text) async {
             // Let Ctrl-C through once a line (see reasoning_canary.dart).
             if (text.endsWith('\n')) {
@@ -216,6 +241,8 @@ Future<void> main(List<String> args) async {
           '${grade.calculations - grade.wrongCalculations}/'
           '${grade.calculations} calculations right  '
           '${turn.generatedTokens} tok  ${seconds.toStringAsFixed(1)} s'
+          '${check ? '  ↺${turn.rejectedLines}' : ''}'
+          '${turn.stoppedOnCheck ? '  stopped on check' : ''}'
           '${grade.error == null ? '' : '  ${grade.error!.name}'}',
         );
         final record = {
@@ -231,6 +258,8 @@ Future<void> main(List<String> args) async {
           'generated_tokens': turn.generatedTokens,
           'inserted_tokens': turn.insertedTokens,
           'thinking_cut': turn.thinkingCut,
+          'rejected_lines': turn.rejectedLines,
+          'stopped_on_check': turn.stoppedOnCheck,
           'seconds': seconds,
           if (keepText) 'problem': problem.text,
           if (keepText) 'text': turn.text,
