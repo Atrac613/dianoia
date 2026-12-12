@@ -1,0 +1,9 @@
+#version 460
+#include "common.glsl"
+
+// Tiled attention over a float32 KV cache (attention_long.glsl).
+#define KEYS Vec4s
+#define VALUES Floats
+#define KEY4(i) p.keys.v[i]
+#define VALUE(i) p.values.v[i]
+#include "attention_long.glsl"
