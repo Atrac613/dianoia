@@ -260,3 +260,52 @@ form: 34 to 45 of 60 replies wrote lists such as `1: 849, 849, 849 +
 move (32 and 56). Tying the sample to a sentence of another problem
 ("if sentence 3 of another problem said … that line would be …") kept
 both the form and the problem apart, and is what the table shows.
+
+### Checking lines, then starting over
+
+Numbered sentences make each line of the answer checkable from the
+problem alone, without knowing its answer.
+`WordProblem.checkNumberedLine` passes a line `k: …` when k follows the
+line before, the calculation starts from that line's count (the starting
+stock for 1), every other number comes from sentence k (2 for doubles, 3
+for triples, or a product of two of its numbers, such as 504 for 9 boxes
+of 56), and an `=` gives the new count. An `Answer:` passes after the
+last sentence's line, with its count. Run over the replies recorded
+above, it flagged 21 of 22 wrong answers with sharing steps and all 5
+without, and no right reply except three that had a wrong line and
+recovered from it.
+
+`--check=on` uses it as `checkLine`: a rejected line is sampled again,
+hotter, up to `--retries` times, and the reply then stops.
+`--attempts=N` solves a stopped problem again from the start with the
+seed the next vote would have, up to N replies. Same problems and first
+replies as the numbered runs above:
+
+| 1.7B, numbered | N=12 | N=16 | N=24 | N=32 | Right | Mean tokens | Time for 60 |
+|---|---|---|---|---|---|---|---|
+| Sharing steps | 11 | 10 | 10 | 7 | 38 | 3,060 | 37 min |
+| Sharing steps, check | 11 | 9 | 9 | 8 | 37 | 2,951 | 44 min |
+| Sharing steps, check, 5 attempts | 15 | 15 | 14 | 13 | 57 | 4,744 | 59 min |
+| No sharing steps | 15 | 14 | 11 | 15 | 55 | 2,033 | 24 min |
+| No sharing steps, check, 5 attempts | 15 | 14 | 15 | 15 | 59 | 2,170 | 26 min |
+
+The check run shared the GPU with another job part of the time, so its
+time is high.
+
+- **Resampling a line does not fix a misreading.** With the check
+  alone, 21 replies with sharing steps stopped after five rejections of
+  the same line, and the answers did not move: a hotter retry of a
+  sentence the model reads wrong reads it wrong again.
+- **Starting over does.** A new reply takes a different path through
+  the problem. All 20 replies that passed on a later attempt were right;
+  39 problems passed on the first reply, 13 on the second, 7
+  later, and one never did. Of the 59 problems answered, 57 were right.
+- **The check is what makes extra replies pay.** Voting five 0.6B
+  replies gained 6 answers; spending the extra replies only where the
+  check stopped one, and keeping the first that passes, gained 19 at
+  about 1.5 times the tokens.
+
+On long word problems, then: number the sentences so the model keeps its
+place, check each line against its sentence, and start a stopped reply
+over instead of retrying its line. Each step removes a kind of error the
+step before could only expose.
