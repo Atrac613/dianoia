@@ -31,6 +31,9 @@
   against its sentence (`WordProblem.checkNumberedLine`) and
   `--attempts=N` solves a reply that stopped on a line again from the
   start: 57 of 60 with sharing steps, 59 without.
+- `send(checkLine:)` also checks the last line of a reply that ends
+  without a newline, and rewinds it when rejected; before, a final
+  `Answer:` line was never checked.
 
 ## 0.6.0
 
