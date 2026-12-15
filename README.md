@@ -129,6 +129,18 @@ the Pixel 8's CPU. On Android the CPU kernels decode Qwen3 faster than
 Vulkan and with less memory, so `InferenceBackend.auto` runs it there; the
 [Qwen3 support](docs/qwen3_support.md) page has both phones' figures.
 
+Long contexts stay on the GPU: past what threadgroup memory holds for one
+token's scores (about 8,160 keys on Apple GPUs, 4,096 on Vulkan),
+attention walks the keys in tiles with an online softmax. On an M2 Max,
+Qwen3 Q8 reads a long prompt, then decodes 64 tokens after it, at:
+
+| Model | 16,000 tokens | 32,600 tokens |
+|---|---|---|
+| Qwen3-0.6B | 191 tok/s prompt, 34.2 tok/s decode | 115 tok/s prompt, 20.1 tok/s decode |
+| Qwen3-1.7B | 127 tok/s prompt, 26.9 tok/s decode | 91 tok/s prompt, 16.9 tok/s decode |
+
+The prompt rate is the whole prompt's average, in chunks of 64 tokens.
+
 Apps should check `LocalModel.isSupported` before offering model downloads.
 
 The x86-64 kernels do NEON's float operations in NEON's order, so their
@@ -452,7 +464,7 @@ state, logit and token to match byte for byte.
 |---|---|
 | `dianoia has no native kernels for ...` | The target is not arm64 macOS, iOS or Android, or x86-64 Windows on a CPU with AVX2, FMA and F16C (Haswell, Zen or later). The quantized weights need the native kernels. |
 | `LocalModel.backend` is `cpu` | No Metal device, or no Vulkan 1.2 device with buffer device addresses; on Windows also no `vulkan-1.dll`, or a discrete GPU without Resizable BAR (the buffers live in the part of its memory the CPU can map). `InferenceBackend.auto` fell back to the CPU kernels. `InferenceBackend.gpu` throws instead. On Android, `auto` also runs Qwen3 on the CPU, where it decodes faster ([Qwen3 support](docs/qwen3_support.md)). |
-| `--max-seq=N is too long for GPU attention` | GPU attention keeps one score per key in threadgroup memory. Lower `contextLength`. |
+| `--max-seq=N is too long for GPU attention` | The GPU library predates tiled attention (a `--gpu-lib` from elsewhere, such as the lab's): its attention keeps one score per key in threadgroup memory, about 8,160 keys on Apple GPUs and 4,096 on Vulkan. Use the package's kernels or lower `contextLength`. The package's own kernels attend by tiles of keys past that, so Qwen3 runs at 16,384 or 32,768 tokens on the GPU. |
 | Edited C or Metal code has no effect | Hook outputs are cached under `.dart_tool/`; delete `.dart_tool/hooks_runner` and run again. |
 | A camera photo takes a long time before the first reply | Encoding grows with the image's tokens, and on the CPU backend it all runs on the CPU. Use `onProgress` and a lower `maxImageTokens` budget (the example uses 256); finer image detail costs more work. |
 | QAD model exists but `isInstalled` is false | Check that the requested model ID and source pins match. A legacy bundle without `qad_source.json` must be explicitly removed and reinstalled. |

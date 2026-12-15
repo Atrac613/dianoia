@@ -128,6 +128,12 @@ static const uint32_t kConv[] =
 static const uint32_t kAttention[] =
 #include "attention.inc"
     ;
+static const uint32_t kAttentionLong[] =
+#include "attention_long.inc"
+    ;
+static const uint32_t kAttentionLongF16[] =
+#include "attention_long_f16.inc"
+    ;
 static const uint32_t kAttentionSplit[] =
 #include "attention_split.inc"
     ;
@@ -212,7 +218,8 @@ static VkDeviceSize gMaxBuffer, gHeapSize;
 static VkPipelineLayout gLayout;
 static VkPipeline gGemvQ8, gGemmQ8, gGemvQ4, gGemmQ4, gRmsNorm, gHeadNormRope, gConv,
     gAttention, gAttentionSplit, gAttentionMerge, gSwiglu, gCopy, gAdd, gSteer, gQuantize,
-    gGemmQ8I8, gGemmQ4I8, gAttentionF16, gAttentionSplitF16, gF32ToF16;
+    gGemmQ8I8, gGemmQ4I8, gAttentionF16, gAttentionSplitF16, gF32ToF16, gAttentionLong,
+    gAttentionLongF16;
 static const uint32_t kDecodeRows[] = {1, 2, 4};
 static VkPipeline gGemvQ4I8[3], gGemvQ8I8[3][3];
 static VkPipeline gGemvQ8I8Vec[3][3];
@@ -480,6 +487,10 @@ LAB_EXPORT int64_t lab_gpu_init(void) {
   gAttentionSplitF16 = pipeline(kAttentionSplitF16, sizeof kAttentionSplitF16);
   // A half KV cache (lab_gpu_supports_f16) needs these two.
   gAttentionF16 = pipeline(kAttentionF16, sizeof kAttentionF16);
+  // Tokens past kMaxKeys keys (lab_gpu_long_attention); without them,
+  // gpu.dart caps maxSeq by lab_gpu_max_shared_memory.
+  gAttentionLong = pipeline(kAttentionLong, sizeof kAttentionLong);
+  gAttentionLongF16 = pipeline(kAttentionLongF16, sizeof kAttentionLongF16);
   gF32ToF16 = pipeline(kF32ToF16, sizeof kF32ToF16);
   PIPELINE(gSwiglu, kSwiglu);
   PIPELINE(gCopy, kCopy);
@@ -534,8 +545,9 @@ LAB_EXPORT void lab_gpu_device_name(char* out, int64_t capacity) {
 
 LAB_EXPORT int64_t lab_gpu_max_buffer_length(void) { return (int64_t)gMaxBuffer; }
 
-// What gpu.dart checks maxSeq against: the attention kernel's scores live in
-// a fixed shared array of kMaxKeys floats (plus 128 bytes, as on Metal).
+// What gpu.dart checks maxSeq against without lab_gpu_long_attention: the
+// attention kernel's scores live in a fixed shared array of kMaxKeys floats
+// (plus 128 bytes, as on Metal).
 LAB_EXPORT int64_t lab_gpu_max_shared_memory(void) { return kMaxKeys * 4 + 128; }
 
 // The heap of the buffers' memory type: on a phone, the shared RAM.
@@ -987,8 +999,13 @@ static void encode_attention(int half, int64_t q, int64_t keys, int64_t values, 
                              (uint32_t)(heads / kvHeads),
                              (float)(1.0 / sqrt((double)hd)),
                              gate >= 0 ? 1u : 0u};
-  dispatch(kKindAttention, half ? gAttentionF16 : gAttention, &p, sizeof p, (uint32_t)heads,
-           (uint32_t)n);
+  // attention.comp keeps every score of the last token in a shared array
+  // of kMaxKeys; past that, attention_long.comp's tiles.
+  const int64_t last = position + n - 1;
+  const int64_t keysOfLast = window > 0 && last >= window ? window : last + 1;
+  const VkPipeline kernel = keysOfLast <= kMaxKeys ? (half ? gAttentionF16 : gAttention)
+                                                   : (half ? gAttentionLongF16 : gAttentionLong);
+  dispatch(kKindAttention, kernel, &p, sizeof p, (uint32_t)heads, (uint32_t)n);
   wrote(out);
 }
 
@@ -1009,6 +1026,15 @@ LAB_EXPORT void lab_gpu_enc_attention_f16(int64_t q, int64_t keys, int64_t value
 // Whether a half KV cache can be used.
 LAB_EXPORT int64_t lab_gpu_supports_f16(void) {
   return gAttentionF16 != VK_NULL_HANDLE && gF32ToF16 != VK_NULL_HANDLE ? 1 : 0;
+}
+
+// Whether attention takes any number of keys: past kMaxKeys,
+// lab_gpu_enc_attention switches to attention_long.comp.
+LAB_EXPORT int64_t lab_gpu_long_attention(void) {
+  return gAttentionLong != VK_NULL_HANDLE &&
+                 (gAttentionLongF16 != VK_NULL_HANDLE || gAttentionF16 == VK_NULL_HANDLE)
+             ? 1
+             : 0;
 }
 
 typedef struct {

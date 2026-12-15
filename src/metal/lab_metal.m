@@ -532,6 +532,126 @@ static void attention_body(device const float* q, device const T* keys,
 ATTENTION_KERNEL(attention, float)
 ATTENTION_KERNEL(attention_f16, half)
 
+// The attention above for tokens whose keys do not all fit in threadgroup
+// memory: it walks the keys in tiles of ATTENTION_TILE, scores each tile as
+// the whole kernel does, and folds it into a running largest score, sum of
+// exponentials and weighted sum of values (an online softmax), rescaling
+// what came before whenever the largest score grows. A thread keeps the
+// running sums of up to ATTENTION_DIMS dimensions, so head_dim may be at
+// most ATTENTION_DIMS * threads. It sums in another order than the whole
+// kernel, so the host uses it only past what the whole kernel can hold.
+constant uint ATTENTION_TILE = 2048;
+constant uint ATTENTION_DIMS = 4;
+template <typename T>
+static void attention_long_body(device const float* q, device const T* keys,
+                                device const T* values, device const float* gate,
+                                device float* out, constant AttentionParams& p,
+                                threadgroup float* scores, threadgroup float* scratch,
+                                uint2 group, uint tid, uint2 size, uint simd, uint lane) {
+  const uint threads = size.x;
+  const uint head = group.x;
+  const uint pos = p.position + group.y;
+  const uint start = p.window > 0 && pos >= p.window ? pos - p.window + 1 : 0;
+  const uint count = pos - start + 1;
+  const ulong qo = ((ulong)group.y * p.heads + head) * p.hd;
+  const uint simds = threads / 32;
+  const uint kvo = head / p.group * p.hd;
+  device const float4* q4 = (device const float4*)(q + qo);
+  const uint hd4 = p.hd / 4;
+  const uint kv4 = p.kv_dim / 4;
+  float m = -INFINITY, sum = 0.0f;
+  float acc[ATTENTION_DIMS];
+  for (uint k = 0; k < ATTENTION_DIMS; k++) acc[k] = 0.0f;
+  for (uint lo = 0; lo < count; lo += ATTENTION_TILE) {
+    const uint here = min(ATTENTION_TILE, count - lo);
+    device const vec<T, 4>* k4 =
+        (device const vec<T, 4>*)(keys + (ulong)(start + lo) * p.kv_dim + kvo);
+    // The previous tile is done with the scores and with scratch.
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint i = simd;
+    for (; i + (ATTENTION_KEYS - 1) * simds < here; i += ATTENTION_KEYS * simds) {
+      float d[ATTENTION_KEYS];
+      for (uint j = 0; j < ATTENTION_KEYS; j++) d[j] = 0.0f;
+      for (uint c = lane; c < hd4; c += 32) {
+        const float4 qc = q4[c];
+        for (uint j = 0; j < ATTENTION_KEYS; j++) {
+          d[j] += dot(qc, float4(k4[(ulong)(i + j * simds) * kv4 + c]));
+        }
+      }
+      for (uint j = 0; j < ATTENTION_KEYS; j++) {
+        const float score = simd_sum(d[j]);
+        if (lane == 0) scores[i + j * simds] = score * p.scale;
+      }
+    }
+    for (; i < here; i += simds) {
+      float d = 0.0f;
+      for (uint c = lane; c < hd4; c += 32) d += dot(q4[c], float4(k4[(ulong)i * kv4 + c]));
+      d = simd_sum(d);
+      if (lane == 0) scores[i] = d * p.scale;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float tm = -INFINITY;
+    for (uint i = tid; i < here; i += threads) tm = max(tm, scores[i]);
+    tm = simd_max(tm);
+    if (lane == 0) scratch[simd] = tm;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    tm = scratch[0];
+    for (uint s = 1; s < simds; s++) tm = max(tm, scratch[s]);
+    const float mn = max(m, tm);
+    const float rescale = lo == 0 ? 0.0f : exp(m - mn);
+    float ts = 0.0f;
+    for (uint i = tid; i < here; i += threads) {
+      const float e = exp(scores[i] - mn);
+      scores[i] = e;
+      ts += e;
+    }
+    // group_sum's barriers also publish the exponentials written above.
+    ts = group_sum(ts, scratch, simd, lane, simds);
+    sum = sum * rescale + ts;
+    m = mn;
+    for (uint k = 0; k < ATTENTION_DIMS; k++) {
+      const uint d = tid + k * threads;
+      if (d >= p.hd) break;
+      device const T* v = values + (ulong)(start + lo) * p.kv_dim + kvo + d;
+      float a = 0.0f;
+      uint i = 0;
+      for (; i + ATTENTION_KEYS <= here; i += ATTENTION_KEYS) {
+        float weight[ATTENTION_KEYS], value[ATTENTION_KEYS];
+        for (uint j = 0; j < ATTENTION_KEYS; j++) {
+          weight[j] = scores[i + j];
+          value[j] = float(v[(ulong)(i + j) * p.kv_dim]);
+        }
+        for (uint j = 0; j < ATTENTION_KEYS; j++) a += weight[j] * value[j];
+      }
+      for (; i < here; i++) a += scores[i] * float(v[(ulong)i * p.kv_dim]);
+      acc[k] = acc[k] * rescale + a;
+    }
+  }
+  const float g = p.gated ? 1.0f / (1.0f + exp(-gate[group.y * p.heads + head])) : 1.0f;
+  for (uint k = 0; k < ATTENTION_DIMS; k++) {
+    const uint d = tid + k * threads;
+    if (d >= p.hd) break;
+    out[qo + d] = p.gated ? (acc[k] / sum) * g : acc[k] / sum;
+  }
+}
+
+#define ATTENTION_LONG_KERNEL(name, T)                                                   \
+  kernel void name(device const float* q [[buffer(0)]], device const T* keys [[buffer(1)]], \
+                   device const T* values [[buffer(2)]], device const float* gate [[buffer(3)]], \
+                   device float* out [[buffer(4)]], constant AttentionParams& p [[buffer(5)]], \
+                   uint2 group [[threadgroup_position_in_grid]],                         \
+                   uint tid [[thread_index_in_threadgroup]],                             \
+                   uint2 size [[threads_per_threadgroup]],                               \
+                   uint simd [[simdgroup_index_in_threadgroup]],                         \
+                   uint lane [[thread_index_in_simdgroup]]) {                            \
+    threadgroup float scores[ATTENTION_TILE];                                            \
+    threadgroup float scratch[32];                                                       \
+    attention_long_body<T>(q, keys, values, gate, out, p, scores, scratch, group, tid, size, \
+                           simd, lane);                                                  \
+  }
+ATTENTION_LONG_KERNEL(attention_long, float)
+ATTENTION_LONG_KERNEL(attention_long_f16, half)
+
 struct AttentionSplitParams {
   uint position;  // of token 0
   uint window;    // 0: every earlier key; else the last `window` keys
@@ -790,7 +910,7 @@ static __unsafe_unretained id<MTLComputePipelineState> gGemvQ8Rows[2], gGemvQ4Ro
 static id<MTLComputePipelineState> gDecodePipelines[4];  // keeps them alive
 static id<MTLComputePipelineState> gGemvQ8, gGemmQ8, gGemvQ4, gGemmQ4, gTouch, gRmsNorm, gHeadNormRope, gConv,
     gAttention, gAttentionSplit, gAttentionMerge, gSwiglu, gCopy, gSteer, gAdd, gAttentionF16,
-    gAttentionSplitF16, gF32ToF16;
+    gAttentionSplitF16, gF32ToF16, gAttentionLong, gAttentionLongF16;
 static double gLastGpuMs;
 static const NSUInteger kRowsPerGroup = 8;
 static const NSUInteger kGemmTokens = 8, kGemmRows = 4;
@@ -861,6 +981,10 @@ int64_t lab_gpu_init(void) {
     gAttentionSplitF16 = pipeline(library, @"attention_split_f16");
     // A half KV cache (lab_gpu_supports_f16) needs these two.
     gAttentionF16 = pipeline(library, @"attention_f16");
+    // Tokens past what the whole kernel's threadgroup memory holds
+    // (lab_gpu_long_attention).
+    gAttentionLong = pipeline(library, @"attention_long");
+    gAttentionLongF16 = pipeline(library, @"attention_long_f16");
     gF32ToF16 = pipeline(library, @"f32_to_f16");
     gSwiglu = pipeline(library, @"swiglu");
     gCopy = pipeline(library, @"copy_f32");
@@ -876,6 +1000,13 @@ int64_t lab_gpu_init(void) {
 // Whether a half KV cache can be used (lab_gpu_enc_attention_f16,
 // lab_gpu_enc_f32_to_f16).
 int64_t lab_gpu_supports_f16(void) { return gAttentionF16 && gF32ToF16 ? 1 : 0; }
+
+// Whether attention takes any number of keys: past what the whole kernel
+// holds in threadgroup memory, lab_gpu_enc_attention switches to a tiled
+// kernel. Otherwise gpu.dart caps maxSeq by lab_gpu_max_shared_memory.
+int64_t lab_gpu_long_attention(void) {
+  return gAttentionLong && (gAttentionLongF16 || !gAttentionF16) ? 1 : 0;
+}
 
 // Copies the device name into out (UTF-8, NUL-terminated).
 void lab_gpu_device_name(char* out, int64_t capacity) {
@@ -1344,7 +1475,13 @@ static void encode_attention(int half, int64_t q, int64_t keys, int64_t values, 
                              (uint32_t)(heads / kvHeads),
                              (float)(1.0 / sqrt((double)hd)),
                              gate >= 0 ? 1u : 0u};
-  [gEnc setComputePipelineState:half ? gAttentionF16 : gAttention];
+  // The whole kernel keeps every score of the last token in threadgroup
+  // memory, next to 128 bytes of its own; past that, the tiled one.
+  const BOOL fits =
+      (NSUInteger)keysOfLast * 4 + 128 <= gDevice.maxThreadgroupMemoryLength;
+  const id<MTLComputePipelineState> state =
+      fits ? (half ? gAttentionF16 : gAttention) : (half ? gAttentionLongF16 : gAttentionLong);
+  [gEnc setComputePipelineState:state];
   [gEnc setBuffer:gTable[q] offset:0 atIndex:0];
   [gEnc setBuffer:gTable[keys] offset:0 atIndex:1];
   [gEnc setBuffer:gTable[values] offset:0 atIndex:2];
@@ -1352,7 +1489,9 @@ static void encode_attention(int half, int64_t q, int64_t keys, int64_t values, 
   [gEnc setBuffer:gTable[gate >= 0 ? gate : q] offset:0 atIndex:3];
   [gEnc setBuffer:gTable[out] offset:0 atIndex:4];
   [gEnc setBytes:&p length:sizeof p atIndex:5];
-  [gEnc setThreadgroupMemoryLength:((NSUInteger)keysOfLast * 4 + 15) / 16 * 16 atIndex:0];
+  if (fits) {
+    [gEnc setThreadgroupMemoryLength:((NSUInteger)keysOfLast * 4 + 15) / 16 * 16 atIndex:0];
+  }
   [gEnc dispatchThreadgroups:MTLSizeMake((NSUInteger)heads, (NSUInteger)n, 1)
        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
   profiled(kKindAttention);
