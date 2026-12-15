@@ -27,7 +27,10 @@
   `--numbered=on` shows the problem one numbered sentence a line and asks
   for a line a sentence; `--shares=off` leaves out the sharing step. On
   12 to 32 steps, numbering took 1.7B from 25 to 38 of 60, and from 34 to
-  55 without sharing steps.
+  55 without sharing steps. `--check=on` checks each numbered line
+  against its sentence (`WordProblem.checkNumberedLine`) and
+  `--attempts=N` solves a reply that stopped on a line again from the
+  start: 57 of 60 with sharing steps, 59 without.
 
 ## 0.6.0
 
