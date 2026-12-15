@@ -251,6 +251,49 @@ void main() {
         expect(short(complete), isTrue);
       });
 
+      test('the last line is checked when the reply ends', () async {
+        // Hot sampling of 'B' alone ends replies a few tokens in, at
+        // end-of-reply and with no newline.
+        ChatSession session() => ChatSession(
+          model,
+          tokenizer,
+          maxNew: 60,
+          sampling: const SamplingParams(temperature: 1.5, seed: 6),
+        );
+        final onlyB = {
+          for (var i = 0; i < model.config.vocabSize; i++)
+            if (i != 66) i,
+        };
+        final plain = await session().send(hi, suppressedTokens: onlyB);
+        expect(plain.text, 'BBBB');
+
+        model.reset();
+        final checked = <String>[];
+        final turn = await session().send(
+          hi,
+          suppressedTokens: onlyB,
+          checkLine: (reply) {
+            checked.add(reply);
+            return reply.trimRight().length <= 1;
+          },
+          lineRetries: 20,
+        );
+        expect(checked.first, 'BBBB\n');
+        expect(checked, everyElement(endsWith('\n')));
+        expect(turn.rejectedLines, greaterThan(0));
+        expect(turn.text.length, lessThanOrEqualTo(1));
+
+        model.reset();
+        final stopped = await session().send(
+          hi,
+          suppressedTokens: onlyB,
+          checkLine: (_) => false,
+          lineRetries: 0,
+        );
+        expect(stopped.stoppedOnCheck, isTrue);
+        expect(stopped.text, isEmpty);
+      });
+
       test('inserted text is fed as part of the reply', () async {
         final logits = <Float32List>[];
         final session = ChatSession(model, tokenizer, maxNew: 20);
