@@ -18,7 +18,8 @@ offers against that and what a live canary measured.
   block of tokens repeated closes its reasoning like the budget does, or
   ends, outside the reasoning (`ChatTurn.stoppedOnRepetition`).
 - **Line checks** (`send(checkLine:, lineRetries:)`): each line is
-  checked when it ends. A rejected line is rewound and sampled again,
+  checked when it ends, the last one too when the reply ends without a
+  newline. A rejected line is rewound and sampled again,
   hotter than `sampling`, up to `lineRetries` times; then the reply ends at
   the last line that passed (`ChatTurn.stoppedOnCheck`). Rewinding is a
   step on Qwen3 and a line's worth of tokens on LFM3, from the checkpoint
@@ -309,3 +310,37 @@ On long word problems, then: number the sentences so the model keeps its
 place, check each line against its sentence, and start a stopped reply
 over instead of retrying its line. Each step removes a kind of error the
 step before could only expose.
+
+### The last line, and 0.6B
+
+The runs above checked a line only when a newline ended it. A reply
+ends without one, so its last line, usually `Answer: …`, went
+unchecked, and a reply that answered after too few lines passed. The
+session now checks the last line too, as if it ended with a newline, and
+rewinds it when rejected. Same problems as above, with 0.6B too:
+
+| 1.7B and 0.6B | N=12 | N=16 | N=24 | N=32 | Right | Answered right | Mean tokens |
+|---|---|---|---|---|---|---|---|
+| 1.7B, sharing steps, check, 5 attempts | 15 | 15 | 14 | 14 | 58 | 58/59 | 4,870 |
+| 0.6B, sharing steps, plain | 2 | 0 | 0 | 0 | 2 | | 3,976 |
+| 0.6B, sharing steps, numbered | 1 | 0 | 4 | 1 | 6 | | 3,759 |
+| 0.6B, sharing steps, check, 5 attempts | 5 | 2 | 4 | 1 | 12 | 12/53 | 8,326 |
+| 0.6B, no sharing steps, check, 5 attempts | 7 | 8 | 4 | 2 | 21 | 21/55 | 6,852 |
+
+The rows with a check ran after the fix; before it,
+1.7B had 57 and 0.6B 10 and 21.
+
+- **For 1.7B a passing reply is now almost always right**: 58 of the 59
+  problems it answered.
+- **0.6B misreads the ordinary sentences too.** It subtracts what the
+  stock receives or buys (`668 - 9 * 56` for 9 boxes of 56 bought) and
+  adds what it ships out. Those lines use the sentence's numbers, so they
+  pass: of the problems 0.6B answered, a fifth to two fifths were
+  right, and 31 and 19 of its last replies were cut at the budget. Checking the direction of each change too would pass the
+  reading of every sentence from the model to the check.
+
+The pipeline, then, rescues a model that reads each sentence right in
+some of its replies, by finding those replies. 1.7B is such a model on
+these problems; 0.6B is not, and no amount of resampling or checking its
+numbers changes that.
+

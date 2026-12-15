@@ -258,7 +258,9 @@ final class ChatSession {
   /// tokens outside the set; end-of-reply tokens are never suppressed. An empty set leaves decoding unchanged.
   /// [checkLine] verifies the reply line by line: whenever a generated
   /// token ends a line, it gets the reply up to that line's newline, and
-  /// returning false rejects the line. The session then rewinds the model
+  /// returning false rejects the line. A last line that the reply ends
+  /// without a newline is checked too, with one added, before the reply
+  /// may end. The session then rewinds the model
   /// to the start of the line and samples it again, up to [lineRetries]
   /// times, after which the reply ends at the last line that passed
   /// ([ChatTurn.stoppedOnCheck]). Rewinding costs a step on attention-only
@@ -396,7 +398,22 @@ final class ChatSession {
           suppressed: suppressed,
           seen: seen,
         );
-        if (model.config.isEos(next)) break;
+        if (model.config.isEos(next)) {
+          // The last line ends with the reply, not a newline: it is
+          // checked as if it had one, and a rejected one is rewound like
+          // any other.
+          if (checkLine == null || gen.length == lineStart) break;
+          if (checkLine('${tokenizer.decode(gen)}\n')) break;
+          rejectedLines++;
+          await rewindLine();
+          if (retries++ >= lineRetries) {
+            stoppedOnCheck = true;
+            await report();
+            break;
+          }
+          if (!await report()) break;
+          continue;
+        }
         if (!await feed(next, wasSampled: true)) break;
         var endsLine = tokenizer.decode([next]).contains('\n');
         final inserted = insert?.call(_complete(tokenizer.decode(gen)));
