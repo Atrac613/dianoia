@@ -37,6 +37,8 @@ final class ChatTurn {
     this.rejectedLines = 0,
     this.stoppedOnCheck = false,
     this.insertedTokens = 0,
+    this.restarts = 0,
+    this.discardedTokens = 0,
   });
 
   /// The generated text, without the end-of-turn token.
@@ -72,6 +74,14 @@ final class ChatTurn {
   /// Tokens that `insert` wrote rather than the model, those of rejected
   /// lines included.
   final int insertedTokens;
+
+  /// Times the reply started over from the prompt after a line failed
+  /// `checkLine` on every try (`send`'s `restarts`).
+  final int restarts;
+
+  /// Tokens of the replies that started over, gone from [text] and the
+  /// model's state but generated all the same.
+  final int discardedTokens;
 
   int get newTokens => promptTokens - reusedTokens;
 }
@@ -131,7 +141,8 @@ final class ChatSession {
   final SamplingParams sampling;
   final Sampler _sampler;
 
-  /// The samplers for retrying a rejected line, by retry (from 1).
+  /// The samplers for retrying a rejected line, by retry (from 1), for
+  /// the first try at a reply.
   final _retrySamplers = <int, Sampler>{};
 
   /// The sampler for retry [retry] of a line `checkLine` rejected. A retry
@@ -139,19 +150,27 @@ final class ChatSession {
   /// mistake is what the model is sure of. Each retry samples hotter
   /// (temperature at least 0.7, plus 0.3 a retry) from more of the
   /// vocabulary (no top-k or top-p; min-p 0.02 keeps out the tail).
-  Sampler _retrySampler(int retry) => _retrySamplers.putIfAbsent(
-    retry,
-    () => Sampler(
-      SamplingParams(
-        temperature:
-            (sampling.temperature < 0.7 ? 0.7 : sampling.temperature) +
-            0.3 * retry,
-        minP: 0.02,
-        presencePenalty: sampling.presencePenalty,
-        seed: sampling.seed == null ? null : sampling.seed! + 7919 * retry,
-      ),
+  Sampler _retrySampler(int retry) =>
+      _retrySamplers.putIfAbsent(retry, () => _newRetrySampler(retry, 0));
+
+  Sampler _newRetrySampler(int retry, int restart) => Sampler(
+    SamplingParams(
+      temperature:
+          (sampling.temperature < 0.7 ? 0.7 : sampling.temperature) +
+          0.3 * retry,
+      minP: 0.02,
+      presencePenalty: sampling.presencePenalty,
+      seed: _restartSeed(restart) == null
+          ? null
+          : _restartSeed(restart)! + 7919 * retry,
     ),
   );
+
+  /// The seed of restart [restart] of a reply (0 is the first try): a
+  /// stride apart from the retry seeds, so that a session with seed
+  /// `s + 104729 * k` samples as restart k of one with seed `s`.
+  int? _restartSeed(int restart) =>
+      sampling.seed == null ? null : sampling.seed! + 104729 * restart;
 
   /// Whether the model may reason before it answers. Off, the prompt asks
   /// for a direct answer (LFM3 and Qwen3 both close an empty think block);
@@ -269,6 +288,12 @@ final class ChatSession {
   /// than [sampling], even after greedy decoding, since the same
   /// parameters mostly draw the same mistake again. A rejected line is taken back
   /// from [onText] too, which then sees shorter text.
+  /// With [restarts], a reply whose line fails on every retry starts over
+  /// from the prompt instead of ending, up to [restarts] times, each time
+  /// sampling afresh from a seed of its own ([ChatTurn.restarts],
+  /// [ChatTurn.discardedTokens]). A retry of the line mostly repeats a
+  /// mistake the model is sure of; a new reply can take another way
+  /// through the problem. It needs [checkLine] and sampling.
   /// [insert] lets a tool write part of the reply: after each generated
   /// token it gets the reply so far, and text it returns is fed as if the
   /// model had generated it, for example a calculator that writes the sum
@@ -292,10 +317,21 @@ final class ChatSession {
     Set<int> suppressedTokens = const {},
     bool Function(String reply)? checkLine,
     int lineRetries = 4,
+    int restarts = 0,
     String? Function(String reply)? insert,
   }) async {
     if (lineRetries < 0) {
       throw ArgumentError.value(lineRetries, 'lineRetries', 'is negative');
+    }
+    if (restarts < 0) {
+      throw ArgumentError.value(restarts, 'restarts', 'is negative');
+    }
+    if (restarts > 0 && checkLine == null) {
+      throw ArgumentError.value(restarts, 'restarts', 'needs checkLine');
+    }
+    // A greedy reply would start over into the same reply.
+    if (restarts > 0 && sampling.temperature <= 0) {
+      throw ArgumentError.value(restarts, 'restarts', 'needs sampling');
     }
     beginModelUse(model);
     try {
@@ -306,6 +342,7 @@ final class ChatSession {
         suppressedTokens,
         checkLine,
         lineRetries,
+        restarts,
         insert,
       );
     } finally {
@@ -320,6 +357,7 @@ final class ChatSession {
     Set<int> suppressedTokens,
     bool Function(String reply)? checkLine,
     int lineRetries,
+    int restarts,
     String? Function(String reply)? insert,
   ) async {
     final suppressed = {...suppressedTokens}
@@ -372,6 +410,17 @@ final class ChatSession {
     var rejectedLines = 0;
     var stoppedOnCheck = false;
     var insertedTokens = 0;
+    // Each restart samples afresh, from its own seed.
+    var restart = 0;
+    var discardedTokens = 0;
+    var sampler = _sampler;
+    final restartRetrySamplers = <int, Sampler>{};
+    Sampler retrySampler(int retry) => restart == 0
+        ? _retrySampler(retry)
+        : restartRetrySamplers.putIfAbsent(
+            retry,
+            () => _newRetrySampler(retry, restart),
+          );
     // Takes the reply back to the start of the current line.
     Future<void> rewindLine() async {
       gen.length = lineStart;
@@ -387,13 +436,35 @@ final class ChatSession {
       onLogits?.call(model.logits);
     }
 
+    // Takes the reply back to the prompt for restart [restart] + 1.
+    Future<void> startOver() async {
+      discardedTokens += gen.length;
+      restart++;
+      lineStart = 0;
+      thinkingAtLineStart = enableThinking;
+      retries = 0;
+      thinkingCut = false;
+      sampler = Sampler(
+        SamplingParams(
+          temperature: sampling.temperature,
+          topK: sampling.topK,
+          topP: sampling.topP,
+          minP: sampling.minP,
+          presencePenalty: sampling.presencePenalty,
+          seed: _restartSeed(restart),
+        ),
+      );
+      restartRetrySamplers.clear();
+      await rewindLine();
+    }
+
     sw
       ..reset()
       ..start();
     try {
       decode:
       while (gen.length < maxNew && model.history.length < model.maxSeq) {
-        final next = (retries == 0 ? _sampler : _retrySampler(retries)).next(
+        final next = (retries == 0 ? sampler : retrySampler(retries)).next(
           model.logits,
           suppressed: suppressed,
           seen: seen,
@@ -407,6 +478,11 @@ final class ChatSession {
           rejectedLines++;
           await rewindLine();
           if (retries++ >= lineRetries) {
+            if (restart < restarts) {
+              await startOver();
+              if (!await report()) break;
+              continue;
+            }
             stoppedOnCheck = true;
             await report();
             break;
@@ -438,6 +514,11 @@ final class ChatSession {
             rejectedLines++;
             await rewindLine();
             if (retries++ >= lineRetries) {
+              if (restart < restarts) {
+                await startOver();
+                if (!await report()) break decode;
+                continue;
+              }
               stoppedOnCheck = true;
               await report();
               break;
@@ -490,6 +571,8 @@ final class ChatSession {
       rejectedLines: rejectedLines,
       stoppedOnCheck: stoppedOnCheck,
       insertedTokens: insertedTokens,
+      restarts: restart,
+      discardedTokens: discardedTokens,
     );
   }
 
