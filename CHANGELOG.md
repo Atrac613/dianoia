@@ -31,6 +31,10 @@
   against its sentence (`WordProblem.checkNumberedLine`) and
   `--attempts=N` solves a reply that stopped on a line again from the
   start: 57 of 60 with sharing steps, 59 without.
+- `send(restarts:)` starts a reply over from the prompt, with a fresh
+  seed, when a line fails `checkLine` on every retry
+  (`ChatTurn.restarts`, `ChatTurn.discardedTokens`). The word problem
+  canary's `--attempts` uses it.
 - `send(checkLine:)` also checks the last line of a reply that ends
   without a newline, and rewinds it when rejected; before, a final
   `Answer:` line was never checked.

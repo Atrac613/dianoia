@@ -348,6 +348,42 @@ may run to the end of the context unless `maxNewTokens` says otherwise; otherwis
 at 512 tokens.
 The library parses tool calls; the app executes the tools and supplies results.
 
+For long reasoning on a small model, the session can bound and check
+it. `thinkingBudget` closes reasoning that runs long, `repetitionGuard`
+one that loops, and `send` takes three hooks:
+
+- `insert` lets a tool write part of the reply. `Calculator.complete`
+  writes the result whenever a line ends in an arithmetic expression and
+  `=`.
+- `checkLine` checks each line as it ends. A rejected line is sampled
+  again, hotter, up to `lineRetries` times.
+- `restarts` starts a reply over from the prompt, with a fresh seed,
+  when a line fails on every retry.
+
+```dart
+final chat = model.chat(
+  enableThinking: true,
+  thinkingBudget: 4096,
+  repetitionGuard: const RepetitionGuard(),
+  sampling: SamplingParams.qwen3Thinking,
+);
+final turn = await chat.send(
+  {'role': 'user', 'content': problem},
+  insert: Calculator.complete,
+  checkLine: (reply) => myCheck(reply), // false rejects the line just ended
+  restarts: 4,
+);
+if (turn.stoppedOnCheck) {
+  // No reply got past the check: treat the answer as unknown.
+}
+```
+
+Retrying a line mostly repeats a mistake the model is sure of; starting
+over lets it take another way through the problem. On long word problems,
+Qwen3-1.7B went from 38 to 58 right of 60 with a check and restarts. See
+[long reasoning](docs/long_reasoning.md) for the canaries and what each
+step changed.
+
 A large tool catalog need not fill the context. Mark tools with
 `"defer_loading": true` and give the model a search tool of your own: the
 deferred tools stay out of the system prompt, and the search tool's reply
