@@ -27,8 +27,8 @@
 /// (ChatSession.send's checkLine). --attempts=N (with --check=on) solves
 /// a problem again from the start, with the seed the next vote would
 /// have, when its reply stopped on a line it could not get past, up to N
-/// replies in all; the last reply is graded, with the tokens and time of
-/// all of them. --votes=N solves each problem N times with
+/// replies in all (ChatSession.send's restarts); the last reply is
+/// graded, with the tokens and time of all of them. --votes=N solves each problem N times with
 /// different seeds and also grades the commonest answer
 /// (WordProblem.majority); the first vote samples as a run without
 /// --votes does, and a problem whose replies were cut short by Ctrl-C
@@ -40,7 +40,6 @@ library;
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
-import 'dart:math' as math;
 
 import 'package:dianoia/lab.dart';
 
@@ -205,58 +204,50 @@ Future<void> main(List<String> args) async {
       final given = <num?>[];
       var interrupted = false;
       for (var vote = 0; vote < votes && !stopping; vote++) {
+        final session = model.chat(
+          maxNewTokens: model.contextLength,
+          sampling: SamplingParams(
+            temperature: temperature,
+            topK: topK,
+            topP: topP,
+            // A stride apart from ChatSession's retry seeds (7919).
+            seed: seed * 1000 + steps + 104729 * vote,
+          ),
+          enableThinking: thinking,
+          thinkingBudget: budget,
+          repetitionGuard: guard,
+        );
         final sw = Stopwatch()..start();
-        late ChatTurn turn;
-        var attempt = 0;
-        var generated = 0;
-        var inserted = 0;
-        var rejectedLines = 0;
-        // A reply that stops on a line it cannot get past starts over.
-        for (; attempt < attempts; attempt++) {
-          final session = model.chat(
-            maxNewTokens: model.contextLength,
-            sampling: SamplingParams(
-              temperature: temperature,
-              topK: topK,
-              topP: topP,
-              // A stride apart from ChatSession's retry seeds (7919).
-              seed: seed * 1000 + steps + 104729 * (vote + attempt),
-            ),
-            enableThinking: thinking,
-            thinkingBudget: budget,
-            repetitionGuard: guard,
-          );
-          turn = await session.send(
-            {
-              'role': 'user',
-              'content': problem.prompt(example: example, numbered: numbered),
-            },
-            insert: calculator ? Calculator.complete : null,
-            // Lines in the reasoning pass; the answer's are checked.
-            checkLine: check
-                ? (reply) {
-                    final end = reply.lastIndexOf('</think>');
-                    if (thinking && end < 0) return true;
-                    return problem.checkNumberedLine(
-                      end < 0 ? reply : reply.substring(end + 8),
-                    );
-                  }
-                : null,
-            lineRetries: retries,
-            onText: (text) async {
-              // Let Ctrl-C through once a line (see reasoning_canary.dart).
-              if (text.endsWith('\n')) {
-                await Future<void>.delayed(Duration.zero);
-              }
-              return !stopping;
-            },
-          );
-          generated += turn.generatedTokens;
-          inserted += turn.insertedTokens;
-          rejectedLines += turn.rejectedLines;
-          if (!turn.stoppedOnCheck || stopping) break;
-        }
-        attempt = math.min(attempt + 1, attempts);
+        final turn = await session.send(
+          {
+            'role': 'user',
+            'content': problem.prompt(example: example, numbered: numbered),
+          },
+          insert: calculator ? Calculator.complete : null,
+          // Lines in the reasoning pass; the answer's are checked.
+          checkLine: check
+              ? (reply) {
+                  final end = reply.lastIndexOf('</think>');
+                  if (thinking && end < 0) return true;
+                  return problem.checkNumberedLine(
+                    end < 0 ? reply : reply.substring(end + 8),
+                  );
+                }
+              : null,
+          lineRetries: retries,
+          // A reply stopped on a line starts over, from the seed of the
+          // next vote.
+          restarts: attempts - 1,
+          onText: (text) async {
+            // Let Ctrl-C through once a line (see reasoning_canary.dart).
+            if (text.endsWith('\n')) {
+              await Future<void>.delayed(Duration.zero);
+            }
+            return !stopping;
+          },
+        );
+        final generated = turn.generatedTokens + turn.discardedTokens;
+        final attempt = turn.restarts + 1;
         final seconds = sw.elapsedMicroseconds / 1e6;
         final grade = problem.grade(turn.text);
         given.add(grade.given);
@@ -268,7 +259,7 @@ Future<void> main(List<String> args) async {
           '${grade.calculations - grade.wrongCalculations}/'
           '${grade.calculations} calculations right  '
           '$generated tok  ${seconds.toStringAsFixed(1)} s'
-          '${check ? '  ↺$rejectedLines' : ''}'
+          '${check ? '  ↺${turn.rejectedLines}' : ''}'
           '${attempts > 1 ? '  ×$attempt' : ''}'
           '${turn.stoppedOnCheck ? '  stopped on check' : ''}'
           '${grade.error == null ? '' : '  ${grade.error!.name}'}',
@@ -284,9 +275,9 @@ Future<void> main(List<String> args) async {
           'interrupted': stopping,
           'prompt_tokens': turn.promptTokens,
           'generated_tokens': generated,
-          'inserted_tokens': inserted,
+          'inserted_tokens': turn.insertedTokens,
           'thinking_cut': turn.thinkingCut,
-          'rejected_lines': rejectedLines,
+          'rejected_lines': turn.rejectedLines,
           'attempts': attempt,
           'stopped_on_check': turn.stoppedOnCheck,
           'seconds': seconds,
