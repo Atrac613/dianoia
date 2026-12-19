@@ -356,6 +356,9 @@ Future<Map<String, Object?>> _round(
     session = sessionFor(part);
     final partFrom = tokens;
     var answering = false;
+    // The text's length when last seen: a rejected line or a restart takes
+    // it back, and the grade with it.
+    var seen = 0;
     turn = await session.send(
       {'role': 'user', 'content': task.segmentPrompt(from, to, start: start)},
       // Every graded line so far right; lines before the first step pass.
@@ -376,7 +379,9 @@ Future<Map<String, Object?>> _round(
           answering = true;
           thinkingTokens += tokens - partFrom;
         }
-        if (text.endsWith('\n')) {
+        final rewound = text.length < seen;
+        seen = text.length;
+        if (text.endsWith('\n') || rewound) {
           final before = grade;
           grade = task.grade(done + _steps(answerOf(text)));
           if (grade.correct > before.correct) {
