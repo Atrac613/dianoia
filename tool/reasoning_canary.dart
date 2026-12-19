@@ -30,10 +30,10 @@
 /// --segment=N works a round N steps at a time, each segment in a fresh
 /// conversation that lists only its own numbers and starts from the
 /// total the reply reached (RunningSumTask.segmentPrompt); a length fits
-/// the context when its longest segment does. Each finished round prints a line and,
-/// with --out, appends a JSON record (with the reply's text under
-/// --keep-text=on); Ctrl-C ends the round in progress
-/// and prints a summary per length.
+/// the context when its longest segment does. Each finished round prints
+/// a line and, with --out, appends a JSON record (with the reply's text
+/// under --keep-text=on); Ctrl-C ends the round in progress and prints a
+/// summary per length.
 library;
 
 import 'dart:async';
