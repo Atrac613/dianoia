@@ -8,7 +8,8 @@
 ///        `[--temperature=0.7] [--top-k=20] [--top-p=0.8]`
 ///        `[--presence-penalty=0] [--guard=off|on]`
 ///        `[--thinking=off|on] [--budget=N] [--stop-on-error=off|on]`
-///        `[--verify=off|on] [--retries=4] [--indexed=off|on]`
+///        `[--verify=off|on] [--retries=4] [--restarts=0]`
+///        `[--indexed=off|on]`
 ///        `[--calculator=off|on]`
 ///        `[--out=canary.jsonl] [--keep-text=off|on]`
 ///
@@ -19,7 +20,10 @@
 /// how the first mistake came. With --verify=on each line is checked as it
 /// is written and a wrong one is rewound and sampled again, up to
 /// --retries times (ChatSession.send's checkLine); the round then ends at
-/// the last right line. --indexed=on labels each number in the prompt
+/// the last right line, or with --restarts=N starts over from the prompt,
+/// up to N times (ChatSession.send's restarts). Lengths in --steps must
+/// differ by other than a multiple of 1000, since a round samples with
+/// seed * 1000 + steps. --indexed=on labels each number in the prompt
 /// with its step (RunningSumTask.indexed). --calculator=on writes each
 /// sum for the model once it has written `a + b =`
 /// (RunningSumTask.completeSum), leaving it the rest of the task. Each finished round prints a line and,
@@ -40,6 +44,7 @@ const _usage =
     '[--rounds=0] [--seed=1] [--temperature=0.7] [--top-k=20] [--top-p=0.8] '
     '[--presence-penalty=0] [--guard=off|on] [--thinking=off|on] '
     '[--budget=N] [--stop-on-error=off|on] [--verify=off|on] [--retries=4] '
+    '[--restarts=0] '
     '[--indexed=off|on] [--calculator=off|on] '
     '[--out=canary.jsonl] [--keep-text=off|on]';
 
@@ -77,6 +82,7 @@ Future<void> main(List<String> args) async {
     'stop-on-error',
     'verify',
     'retries',
+    'restarts',
     'indexed',
     'calculator',
     'out',
@@ -103,7 +109,11 @@ Future<void> main(List<String> args) async {
       : parse('context', '', int.tryParse);
   final ladder = parse('steps', '25,50,100,200,400', (s) {
     final steps = s.split(',').map(int.tryParse).toList();
-    return steps.any((n) => n == null || n < 1) ? null : steps.cast<int>();
+    if (steps.any((n) => n == null || n < 1)) return null;
+    // A round samples with seed * 1000 + steps: lengths a multiple of
+    // 1000 apart would share seeds across rounds.
+    final residues = {for (final n in steps) n! % 1000};
+    return residues.length < steps.length ? null : steps.cast<int>();
   });
   final rounds = parse('rounds', '0', int.tryParse);
   var seed = parse('seed', '1', int.tryParse);
@@ -125,6 +135,12 @@ Future<void> main(List<String> args) async {
   final calculator = flag('calculator');
   final retries = parse('retries', '4', int.tryParse);
   if (retries < 0) _fail('--retries must not be negative');
+  final restarts = parse('restarts', '0', int.tryParse);
+  if (restarts < 0) _fail('--restarts must not be negative');
+  if (restarts > 0 && !verify) _fail('--restarts needs --verify=on');
+  if (restarts > 0 && sampling.temperature <= 0) {
+    _fail('--restarts needs a temperature above 0');
+  }
   final out = options['out'] == null ? null : File(options['out']!);
   final keepText = flag('keep-text');
 
@@ -155,6 +171,7 @@ Future<void> main(List<String> args) async {
     'indexed': indexed,
     'calculator': calculator,
     if (verify) 'retries': retries,
+    if (verify) 'restarts': restarts,
   };
   stdout.writeln(
     'settings: ${settings.entries.map((e) => '${e.key}=${e.value}').join(' ')}',
@@ -204,6 +221,7 @@ Future<void> main(List<String> args) async {
         stopOnError: stopOnError,
         verify: verify,
         retries: retries,
+        restarts: restarts,
         calculator: calculator,
         keepText: keepText,
         stopping: () => stopping,
@@ -239,6 +257,7 @@ Future<Map<String, Object?>> _round(
   required bool stopOnError,
   required bool verify,
   required int retries,
+  required int restarts,
   required bool calculator,
   required bool keepText,
   required bool Function() stopping,
@@ -296,6 +315,7 @@ Future<Map<String, Object?>> _round(
           }
         : null,
     lineRetries: retries,
+    restarts: restarts,
     insert: calculator ? RunningSumTask.completeSum : null,
     onText: (text) async {
       tokens++;
@@ -348,7 +368,10 @@ Future<Map<String, Object?>> _round(
     _ => 'end',
   };
   show(force: true);
-  stdout.writeln('  → $stop${turn.thinkingCut ? ' (thinking cut)' : ''}');
+  stdout.writeln(
+    '  → $stop${turn.thinkingCut ? ' (thinking cut)' : ''}'
+    '${turn.restarts > 0 ? ' after ${turn.restarts} restarts' : ''}',
+  );
   return {
     'steps': task.steps,
     'seed': task.seed,
@@ -359,6 +382,8 @@ Future<Map<String, Object?>> _round(
     'thinking_tokens': answerFrom,
     'thinking_cut': turn.thinkingCut,
     'rejected_lines': turn.rejectedLines,
+    'restarts': turn.restarts,
+    'discarded_tokens': turn.discardedTokens,
     'inserted_tokens': turn.insertedTokens,
     // With --verify, every token fed, rejected lines included.
     'work_tokens': tokens,
