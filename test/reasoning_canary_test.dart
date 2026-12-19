@@ -94,6 +94,45 @@ void main() {
     expect(task.prompt, isNot(contains('1) ')));
   });
 
+  test('the whole prompt is the segment of every step from 0', () {
+    for (final t in [task, RunningSumTask(5, seed: 1, indexed: true)]) {
+      final lines = t.answer.split('\n');
+      final numbers = t.indexed
+          ? [for (var i = 0; i < 5; i++) '${i + 1}) ${t.numbers[i]}'].join(', ')
+          : t.numbers.join(', ');
+      expect(
+        t.prompt,
+        'Add these 5 numbers one at a time, starting from 0. Write one line '
+        'per number, numbered from 1, and nothing else. The first lines '
+        'are:\n${lines[0]}\n${lines[1]}\n\nNumbers: $numbers',
+      );
+    }
+  });
+
+  test('a segment prompt lists its own steps from the carried total', () {
+    final t = RunningSumTask(6, seed: 1, indexed: true);
+    final n = t.numbers;
+    final p = t.segmentPrompt(2, 5, start: 100);
+    expect(
+      p,
+      startsWith(
+        'Add these 3 numbers one at a time, starting from 100. Write one '
+        'line per number, numbered from 3, and nothing else.',
+      ),
+    );
+    expect(
+      p,
+      contains(
+        '3: 100 + ${n[2]} = ${100 + n[2]}\n'
+        '4: ${100 + n[2]} + ${n[3]} = ${100 + n[2] + n[3]}\n\n',
+      ),
+    );
+    expect(p, endsWith('Numbers: 3) ${n[2]}, 4) ${n[3]}, 5) ${n[4]}'));
+    expect(t.segmentPrompt(5, 6, start: 7), contains('6: 7 + ${n[5]} = '));
+    expect(() => t.segmentPrompt(3, 3, start: 0), throwsArgumentError);
+    expect(() => t.segmentPrompt(4, 7, start: 0), throwsRangeError);
+  });
+
   test('completeSum adds the numbers of an unfinished last line', () {
     expect(RunningSumTask.completeSum('1: 0 + 34 ='), ' 34\n');
     expect(

@@ -62,12 +62,28 @@ final class RunningSumTask {
 
   /// The user message that asks for the steps. Two worked lines show the
   /// form: small models copy a `<placeholder>` literally.
-  String get prompt {
-    final lines = answer.split('\n');
-    return 'Add these $steps numbers one at a time, starting from 0. Write '
-        'one line per number, numbered from 1, and nothing else. The first '
-        'lines are:\n${lines.take(2).join('\n')}\n\n'
-        'Numbers: ${indexed ? [for (var i = 0; i < steps; i++) '${i + 1}) ${numbers[i]}'].join(', ') : numbers.join(', ')}';
+  String get prompt => segmentPrompt(0, steps, start: 0);
+
+  /// The user message that asks for steps [from] to [to] (from 0, [to]
+  /// excluded) only, adding from [start]: a long task worked in segments,
+  /// each in a fresh conversation, with only the total carried from one to
+  /// the next. Lines keep their step numbers, so the replies of all the
+  /// segments, joined, grade as one reply. [start] is the total the last
+  /// segment's reply reached, right or wrong; the two worked lines add
+  /// from it. The whole task, from 0, is [prompt].
+  String segmentPrompt(int from, int to, {required int start}) {
+    RangeError.checkValidRange(from, to, steps);
+    if (from == to) throw ArgumentError.value(to, 'to', 'empty segment');
+    final lines = <String>[];
+    var total = start;
+    for (var i = from; i < to && i < from + 2; i++) {
+      lines.add('${i + 1}: $total + ${numbers[i]} = ${total += numbers[i]}');
+    }
+    final shown = numbers.sublist(from, to);
+    return 'Add these ${to - from} numbers one at a time, starting from '
+        '$start. Write one line per number, numbered from ${from + 1}, and '
+        'nothing else. The first lines are:\n${lines.join('\n')}\n\n'
+        'Numbers: ${indexed ? [for (var i = from; i < to; i++) '${i + 1}) ${numbers[i]}'].join(', ') : shown.join(', ')}';
   }
 
   /// The full correct answer, for sizing a round against the context.

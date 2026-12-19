@@ -421,6 +421,40 @@ void main() {
         expect(model.history.length, turn.promptTokens + turn.generatedTokens);
       });
 
+      test('a stop on the end of a line waits for its check', () async {
+        // The newline sampled, or inserted after each 'B'.
+        for (final inserting in [false, true]) {
+          final checked = <String>[];
+          final session = ChatSession(
+            model,
+            tokenizer,
+            maxNew: 30,
+            sampling: const SamplingParams(seed: 1),
+          );
+          final turn = await session.send(
+            hi,
+            suppressedTokens: lines(),
+            insert: inserting
+                ? (reply) => reply.endsWith('B') ? '=\n' : null
+                : null,
+            // Rejects the first line once.
+            checkLine: (reply) {
+              checked.add(reply);
+              return checked.length > 1;
+            },
+            // Stops once a line ends.
+            onText: (text) => !text.endsWith('\n'),
+          );
+          expect(turn.rejectedLines, 1, reason: 'inserting: $inserting');
+          expect(checked, hasLength(2));
+          expect(turn.text, checked.last);
+          expect(
+            model.history.length,
+            turn.promptTokens + turn.generatedTokens,
+          );
+        }
+      });
+
       test('a negative retry count is refused', () {
         expect(
           () => ChatSession(model, tokenizer).send(hi, lineRetries: -1),

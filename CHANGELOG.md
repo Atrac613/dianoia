@@ -38,6 +38,15 @@
 - `send(checkLine:)` also checks the last line of a reply that ends
   without a newline, and rewinds it when rejected; before, a final
   `Answer:` line was never checked.
+- A stop that `send`'s `onText` asks for on the token ending a line now
+  comes after that line's check, and a rejected line takes the stop back;
+  before, the line went unchecked.
+- `RunningSumTask.segmentPrompt` asks for a segment of a running sum from
+  a carried total. Lab: the reasoning canary's `--segment=N` works a
+  round in fresh sessions of N steps each, carrying only the total, and
+  `--restarts=N` starts a verified round over from the prompt. Whole,
+  Qwen3-1.7B got none of four 1,000-step rounds right; in 200-step
+  segments it got three, and one of two 2,000-step rounds.
 
 ## 0.6.0
 

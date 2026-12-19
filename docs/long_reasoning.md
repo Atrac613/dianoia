@@ -19,7 +19,9 @@ offers against that and what a live canary measured.
   ends, outside the reasoning (`ChatTurn.stoppedOnRepetition`).
 - **Line checks** (`send(checkLine:, lineRetries:)`): each line is
   checked when it ends, the last one too when the reply ends without a
-  newline. A rejected line is rewound and sampled again,
+  newline, and a stop that `onText` asks for on the token ending a line
+  comes after that line's check. A rejected line is rewound and sampled
+  again,
   hotter than `sampling`, up to `lineRetries` times; then the reply ends at
   the last line that passed (`ChatTurn.stoppedOnCheck`). Rewinding is a
   step on Qwen3 and a line's worth of tokens on LFM3, from the checkpoint
@@ -53,7 +55,10 @@ The canary reports how many steps were right before the first mistake.
 Options: `--indexed=on` labels each number with its step (`31) 71`),
 `--verify=on` rejects wrong lines through `checkLine`, and
 `--calculator=on` writes each sum through `insert`, from the model's own
-two numbers, so the model still has to count, find and carry.
+two numbers, so the model still has to count, find and carry. With
+`--verify=on`, `--restarts=N` starts a round over from the prompt when a
+line fails on every retry, and `--segment=N` works a round in fresh
+sessions of N steps each ([Segments](#segments)).
 
 ```bash
 dart run tool/reasoning_canary.dart <bundle> --context=8160 \
@@ -100,6 +105,80 @@ What the runs show:
 In short: make each step depend only on what is in front of the model,
 check its lines to catch slips, and give a tool what the model gets
 confidently wrong. A bigger model alone moved none of these limits much.
+
+### Longer sums
+
+With the GPU attention no longer capped at 8,160 positions, the best
+setup above ran 500 and 1,000 steps: indexed, calculator, seeds 1 to 12
+at 500 and 1 to 4 at 1,000, in a 24,576-token context (32,768 at 1,000).
+
+| Model and conditions | Steps | Rounds right | Median steps right | Seconds a round |
+|---|---|---|---|---|
+| 1.7B | 500 | 4/12 | 264 | 229 |
+| 1.7B, verified, 4 restarts | 500 | 5/12 | 400.5 | 358 |
+| 1.7B | 1,000 | 0/4 | 156.5 | 688 |
+| 1.7B, verified, 4 restarts | 1,000 | 0/4 | 156.5 | 399 |
+| 0.6B, verified, 4 restarts | 25 to 200 | 24/24 | | |
+| 0.6B, verified, 4 restarts | 500 | 4/12 | 233 | 303 |
+
+- **Past 200 steps the first mistakes are walls.** All of 1.7B's are
+  `operand`, and 7 of 8 at 500 steps add the number of the next label: a
+  line `145: …` adds the number after `146)`. 0.6B skips a label instead,
+  `200:` after `198:` in three rounds. A wall comes back on every retry,
+  the same line token for token, and every restart reaches it: of the
+  eight 1.7B rounds, verifying got past only two first mistakes, at
+  steps 75 and 80, and one of those rounds then stopped at step 184.
+- **The walls come from the length of the prompt, not the numbers.** A
+  seed's first numbers are the same at every length. Seeds 2 to 4 were
+  right at 500 steps (seed 3 once verified) but met walls at steps 128
+  to 217 at 1,000, and seeds 5 and 6 met theirs at steps 145 and 169 of
+  a 500-step prompt, though every 200-step round of the table above was
+  right. The longer the list, the less surely the model finds a label
+  in it.
+
+### Segments
+
+`--segment=N` works a round in fresh sessions of N steps each. Each is
+asked for its own steps only, from the total the reply reached before it
+(`RunningSumTask.segmentPrompt`), so one number is carried between them
+and the model still finds, counts and carries every step. With 200 steps
+a segment, a 12,288-token context and otherwise as above:
+
+| Model and conditions | Steps | Rounds right | Whole prompt | Seconds a round |
+|---|---|---|---|---|
+| 1.7B | 1,000 | 2/4 | 0/4 | 372 |
+| 1.7B, verified, 4 restarts | 500 | 9/12 | 5/12 | 179 |
+| 1.7B, verified, 4 restarts | 1,000 | 3/4 | 0/4 | 395 |
+| 1.7B, verified, 4 restarts | 2,000 | 1/2 | does not fit 32,768 | 575 |
+| 0.6B, verified, 4 restarts | 500 | 10/12 | 4/12 | 105 |
+| 0.6B, verified, 4 restarts | 1,000 | 2/4 | | 219 |
+
+- **Segments take the length walls away.** Seeds 2 to 4 at 1,000 steps
+  and seeds 5, 6 and 10 at 500 were all right, and so were 0.6B's
+  rounds that skipped 199. 1.7B's seed 2 got all 2,000 steps right:
+  about 44,900 tokens in 818 seconds, with two restarts.
+- **What stays are walls of the numbers themselves**, inside a segment
+  and the same on every try. 1.7B's seed 1 adds the wrong number at step
+  695 at 1,000 and 2,000 steps, verified or not, seed 8 at 384, and
+  seed 9 at 113, in the first segment. 0.6B's are at 266, 491, 499 and
+  571.
+- **A segment's end is a new place to slip.** One segment that should
+  have ended at line 800 closed at 799 with `This is the final output as
+  requested.`, and 1.7B's seed 11 writes a wrong label or a closing line
+  for line 500 on every restart.
+- **Segments are faster.** Attending over at most about 6,200 positions
+  instead of up to 30,500, 1.7B wrote about 55 tokens a second instead of
+  31, and a 1,000-step round took 372 seconds on average instead of
+  688.
+
+The canary stops a segment on the newline of its last line, and before
+`ChatSession` checked a line ahead of such a stop, that line went
+unchecked: the first segmented runs passed a repeated `499:`.
+
+So the limit at these lengths is how much one context holds, not how
+long the model reasons. A task cut into pieces small enough to be
+reliable, with a little state carried between them, runs as far as
+there is time.
 
 ## Word problems
 
