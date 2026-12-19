@@ -294,6 +294,82 @@ void main() {
         expect(stopped.text, isEmpty);
       });
 
+      test('a restart samples as a session seeded for it', () async {
+        final onlyB = {
+          for (var i = 0; i < model.config.vocabSize; i++)
+            if (i != 66) i,
+        };
+        ChatSession session(int seed) => ChatSession(
+          model,
+          tokenizer,
+          maxNew: 60,
+          sampling: SamplingParams(temperature: 1.5, seed: seed),
+        );
+        final fresh = await session(
+          6 + 104729,
+        ).send(hi, suppressedTokens: onlyB, checkLine: (_) => true);
+
+        model.reset();
+        var calls = 0;
+        final turn = await session(6).send(
+          hi,
+          suppressedTokens: onlyB,
+          // Rejects the first line once; with no retries the reply
+          // starts over, and then every line passes.
+          checkLine: (_) => ++calls > 1,
+          lineRetries: 0,
+          restarts: 1,
+        );
+        expect(turn.restarts, 1);
+        expect(turn.stoppedOnCheck, isFalse);
+        expect(turn.rejectedLines, 1);
+        // The first try had only the rejected line, which is not kept.
+        expect(turn.discardedTokens, 0);
+        expect(turn.text, fresh.text);
+        expect(model.history.length, turn.promptTokens + turn.generatedTokens);
+      });
+
+      test('a reply stops once its restarts run out', () async {
+        // Seed 2 writes a line on every try, so every try is rejected
+        // (others may end a try with an empty reply, which has no line).
+        final session = ChatSession(
+          model,
+          tokenizer,
+          maxNew: 30,
+          sampling: const SamplingParams(temperature: 1, seed: 2),
+        );
+        final turn = await session.send(
+          hi,
+          suppressedTokens: lines(),
+          checkLine: (_) => false,
+          lineRetries: 1,
+          restarts: 2,
+        );
+        expect(turn.stoppedOnCheck, isTrue);
+        expect(turn.restarts, 2);
+        expect(turn.rejectedLines, 6);
+        expect(turn.text, isEmpty);
+        expect(model.history.length, turn.promptTokens);
+      });
+
+      test('restarts need a line check and sampling', () async {
+        final sampled = ChatSession(
+          model,
+          tokenizer,
+          sampling: const SamplingParams(temperature: 1, seed: 1),
+        );
+        expect(() => sampled.send(hi, restarts: 1), throwsArgumentError);
+        expect(
+          () => sampled.send(hi, checkLine: (_) => true, restarts: -1),
+          throwsArgumentError,
+        );
+        final greedy = ChatSession(model, tokenizer);
+        expect(
+          () => greedy.send(hi, checkLine: (_) => true, restarts: 1),
+          throwsArgumentError,
+        );
+      });
+
       test('inserted text is fed as part of the reply', () async {
         final logits = <Float32List>[];
         final session = ChatSession(model, tokenizer, maxNew: 20);

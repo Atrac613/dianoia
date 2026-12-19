@@ -24,6 +24,10 @@ offers against that and what a live canary measured.
   the last line that passed (`ChatTurn.stoppedOnCheck`). Rewinding is a
   step on Qwen3 and a line's worth of tokens on LFM3, from the checkpoint
   at the previous line.
+- **Restarts** (`send(restarts:)`): a reply whose line fails on every
+  retry starts over from the prompt with a fresh seed, up to `restarts`
+  times (`ChatTurn.restarts`, `ChatTurn.discardedTokens`). A session
+  seeded `s + 104729 * k` samples as restart k of one seeded `s`.
 - **Inserted text** (`send(insert:)`): after each generated token a tool
   may write the next part of the reply, for example the result of a sum
   the model has just written out. The model continues from it
@@ -279,7 +283,7 @@ recovered from it.
 `--check=on` uses it as `checkLine`: a rejected line is sampled again,
 hotter, up to `--retries` times, and the reply then stops.
 `--attempts=N` solves a stopped problem again from the start with the
-seed the next vote would have, up to N replies. Same problems and first
+seed the next vote would have, up to N replies (`send(restarts:)`). Same problems and first
 replies as the numbered runs above:
 
 | 1.7B, numbered | N=12 | N=16 | N=24 | N=32 | Right | Mean tokens | Time for 60 |
@@ -338,6 +342,11 @@ The rows with a check ran after the fix; before it,
   pass: of the problems 0.6B answered, a fifth to two fifths were
   right, and 31 and 19 of its last replies were cut at the budget. Checking the direction of each change too would pass the
   reading of every sentence from the model to the check.
+
+Nor is it short of time. With a 16,384-token context and a 12,288-token
+budget, no 0.6B reply was cut, and it answered 10 of 60 with sharing
+steps and 22 without (12 and 21 at 4,096), at about 11,200 and 8,100
+tokens a problem.
 
 The pipeline, then, rescues a model that reads each sentence right in
 some of its replies, by finding those replies. 1.7B is such a model on
