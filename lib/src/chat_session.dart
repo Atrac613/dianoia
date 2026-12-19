@@ -269,7 +269,9 @@ final class ChatSession {
   /// [onText] streams the reply: after each generated token it gets the
   /// text so far, without an incomplete UTF-8 sequence at the end.
   /// Returning false ends the reply there, which is then stored as it
-  /// stands. An asynchronous [onText] lets the caller's event loop run
+  /// stands; with [checkLine], a stop on the token that ends a line comes
+  /// after that line's check, and a rejected line takes the stop back
+  /// with it. An asynchronous [onText] lets the caller's event loop run
   /// between tokens, so that a request to stop can arrive.
   /// [suppressedTokens] are never generated in this reply, for example
   /// `<tool_call>` when the caller offers no tools and the model would
@@ -490,18 +492,26 @@ final class ChatSession {
           if (!await report()) break;
           continue;
         }
-        if (!await feed(next, wasSampled: true)) break;
+        // A stop asked for on the token that ends a line waits for the
+        // line's check: a rejected line takes the stop back with it.
+        var stop = !await feed(next, wasSampled: true);
         var endsLine = tokenizer.decode([next]).contains('\n');
-        final inserted = insert?.call(_complete(tokenizer.decode(gen)));
+        final inserted = stop
+            ? null
+            : insert?.call(_complete(tokenizer.decode(gen)));
         if (inserted != null && inserted.isNotEmpty) {
           final tokens = tokenizer.encode(inserted);
           if (model.history.length + tokens.length > model.maxSeq) break;
-          for (final token in tokens) {
-            if (!await feed(token)) break decode;
+          for (var i = 0; i < tokens.length; i++) {
+            if (await feed(tokens[i])) continue;
+            // Stopped inside the inserted text: no whole line to check.
+            if (i < tokens.length - 1) break decode;
+            stop = true;
           }
           insertedTokens += tokens.length;
           endsLine = endsLine || inserted.contains('\n');
         }
+        if (stop && (checkLine == null || !endsLine)) break;
         if (checkLine != null && endsLine) {
           final text = tokenizer.decode(gen);
           if (checkLine(text.substring(0, text.lastIndexOf('\n') + 1))) {
@@ -510,6 +520,7 @@ final class ChatSession {
             if (thinking && _closesThinking(gen)) thinking = false;
             thinkingAtLineStart = thinking;
             await model.checkpoint();
+            if (stop) break;
           } else {
             rejectedLines++;
             await rewindLine();
