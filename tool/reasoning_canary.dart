@@ -361,7 +361,7 @@ Future<Map<String, Object?>> _round(
       // Every graded line so far right; lines before the first step pass.
       checkLine: verify
           ? (reply) {
-              final g = task.grade(done + answerOf(reply));
+              final g = task.grade(done + _steps(answerOf(reply)));
               if (g.correct == g.lines) return true;
               rejected++;
               return false;
@@ -378,7 +378,7 @@ Future<Map<String, Object?>> _round(
         }
         if (text.endsWith('\n')) {
           final before = grade;
-          grade = task.grade(done + answerOf(text));
+          grade = task.grade(done + _steps(answerOf(text)));
           if (grade.correct > before.correct) {
             correctTokens = tokens;
             correctSeconds = sw.elapsedMicroseconds / 1e6;
@@ -409,7 +409,7 @@ Future<Map<String, Object?>> _round(
     discardedTokens += turn.discardedTokens;
     insertedTokens += turn.insertedTokens;
     thinkingCut |= turn.thinkingCut;
-    final answer = answerOf(turn.text);
+    final answer = _steps(answerOf(turn.text), finished: true);
     done += answer.endsWith('\n') ? answer : '$answer\n';
     final before = grade;
     grade = task.grade(done);
@@ -469,6 +469,19 @@ Future<Map<String, Object?>> _round(
     'first_error_seconds': errorSeconds,
     if (keepText) 'text': texts.join('\n'),
   };
+}
+
+/// [answer], one segment's, from its first step line: what comes before,
+/// such as `Here is the output:`, is skipped in each segment as
+/// RunningSumTask.grade skips it at the start of the whole reply. Empty
+/// before any step line is complete, or [finished] and written.
+String _steps(String answer, {bool finished = false}) {
+  final lines = answer.split('\n');
+  final complete = finished ? lines.length : lines.length - 1;
+  for (var i = 0; i < complete; i++) {
+    if (_stepTotal.hasMatch(lines[i])) return lines.skip(i).join('\n');
+  }
+  return '';
 }
 
 /// The total of [text]'s last line, when it is a step line: what the next
