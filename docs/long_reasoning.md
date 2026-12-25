@@ -157,11 +157,10 @@ a segment, a 12,288-token context and otherwise as above:
   and seeds 5, 6 and 10 at 500 were all right, and so were 0.6B's
   rounds that skipped 199. 1.7B's seed 2 got all 2,000 steps right:
   about 44,900 tokens in 818 seconds, with two restarts.
-- **What stays are walls of the numbers themselves**, inside a segment
-  and the same on every try. 1.7B's seed 1 adds the wrong number at step
-  695 at 1,000 and 2,000 steps, verified or not, seed 8 at 384, and
-  seed 9 at 113, in the first segment. 0.6B's are at 266, 491, 499 and
-  571.
+- **Some walls stay inside a segment**, the same on every try. 1.7B's
+  seed 1 adds the wrong number at step 695 at 1,000 and 2,000 steps,
+  verified or not, seed 8 at 384, and seed 9 at 113, in the first
+  segment. 0.6B's are at 266, 491, 499 and 571.
 - **A segment's end is a new place to slip.** One segment that should
   have ended at line 800 closed at 799 with `This is the final output as
   requested.`, and 1.7B's seed 11 writes a wrong label or a closing line
@@ -175,10 +174,33 @@ The canary stops a segment on the newline of its last line, and before
 `ChatSession` checked a line ahead of such a stop, that line went
 unchecked: the first segmented runs passed a repeated `499:`.
 
+Shorter segments trade one kind of mistake for the other. Rounds right,
+all verified with 4 restarts:
+
+| Model | Steps a segment | 500 steps | 1,000 steps |
+|---|---|---|---|
+| 1.7B | 200 | 9/12 | 3/4 |
+| 1.7B | 100 | 11/12 | 0/4 |
+| 1.7B | 50 | | 3/4 |
+| 0.6B | 200 | 10/12 | 2/4 |
+| 0.6B | 100 | 11/12 | 2/4 |
+| 0.6B | 50 | | 4/4 |
+
+- **The walls inside a segment go too.** With the same numbers in
+  segments of 100, 1.7B gets past steps 113, 384 and 695. 0.6B still
+  stops at 491 and meets a new wall at 695. In segments of 50 neither
+  model met one. So these walls also come from how much the prompt
+  holds, not from the numbers alone.
+- **There are more ends to slip on.** Every round 1.7B lost in segments
+  of 100 or 50 stopped on the last line of a segment (500, 700, 800 or
+  900), on every retry and restart.
+
 So the limit at these lengths is how much one context holds, not how
 long the model reasons. A task cut into pieces small enough to be
 reliable, with a little state carried between them, runs as far as
-there is time.
+there is time. How small is for each model to say, and four rounds of
+1,000 steps say it only roughly: 0.6B did best at 50 steps, while 1.7B
+did no better at 50 than at 200.
 
 ## Word problems
 

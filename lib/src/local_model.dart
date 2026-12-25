@@ -79,10 +79,11 @@ final class LocalModel {
   /// [contextLength] is the most tokens a conversation holds, prompt and
   /// replies together: by default 4096 for Qwen3, whose thinking runs
   /// long, except on Vulkan, where its KV cache stays float32 and twice
-  /// the size, and 2048 for LFM3. GPU attention keeps a score per key in
-  /// on-chip memory, so a much longer context may not fit on the GPU; 4096
-  /// does on the phones measured. [threads] native threads share each CPU
-  /// matrix product.
+  /// the size, and 2048 for LFM3. A longer one runs on the GPU too, at the
+  /// price of memory and speed: the GPU reserves the KV cache for the whole
+  /// context up front (for Qwen3, 115 KB a token, or 470 MB at 4096), and
+  /// every token takes longer the more of it is in use. [threads] native
+  /// threads share each CPU matrix product.
   static Future<LocalModel> load(
     String dir, {
     InferenceBackend backend = InferenceBackend.auto,
