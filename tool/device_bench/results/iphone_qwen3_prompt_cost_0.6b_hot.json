@@ -1,0 +1,90 @@
+{
+  "started": "2026-12-25T22:58:01.222120",
+  "os": "Version 27.3 (Build 24C69)",
+  "build": "v0.6.0-84-g10fe932-dirty",
+  "spec": "qwen3-0.6b-q8-23749fe",
+  "install": {
+    "already_installed": true,
+    "bundle_files": {
+      "model.safetensors": 273432,
+      "config.json": 726,
+      "tokenizer.json": 11422654,
+      "LICENSE": 11343,
+      "generation_config.json": 239,
+      "qwen3-q8.cache": 671531008
+    }
+  },
+  "prompt_cost": {
+    "prompt_tokens": 512,
+    "chunk_64": {
+      "thermal": [
+        2,
+        2
+      ],
+      "reference": {
+        "median_ms": 2257.194,
+        "best_ms": 2208.307,
+        "tok_per_s": 226.8303034652759,
+        "chunk_ms": 282.14925
+      },
+      "matrix": {
+        "median_ms": 823.555,
+        "best_ms": 817.569,
+        "tok_per_s": 621.6949687634707,
+        "chunk_ms": 102.944375
+      },
+      "logits": {
+        "kl": 3.438650083434028e-8,
+        "same_top": true,
+        "same_bits_as_chunk_64": true
+      }
+    },
+    "chunk_128": {
+      "thermal": [
+        2,
+        2
+      ],
+      "reference": {
+        "median_ms": 2497.886,
+        "best_ms": 2439.848,
+        "tok_per_s": 204.97332544399544,
+        "chunk_ms": 624.4715
+      },
+      "matrix": {
+        "median_ms": 801.717,
+        "best_ms": 785.65,
+        "tok_per_s": 638.6293417752149,
+        "chunk_ms": 200.42925
+      },
+      "logits": {
+        "kl": 3.438650083434028e-8,
+        "same_top": true,
+        "same_bits_as_chunk_64": true
+      }
+    },
+    "chunk_256": {
+      "thermal": [
+        2,
+        2
+      ],
+      "reference": {
+        "median_ms": 3176.484,
+        "best_ms": 3136.701,
+        "tok_per_s": 161.18450462838788,
+        "chunk_ms": 1588.242
+      },
+      "matrix": {
+        "median_ms": 962.135,
+        "best_ms": 943.557,
+        "tok_per_s": 532.1498542304355,
+        "chunk_ms": 481.0675
+      },
+      "logits": {
+        "kl": 3.438650083434028e-8,
+        "same_top": true,
+        "same_bits_as_chunk_64": true
+      }
+    }
+  },
+  "finished": true
+}
