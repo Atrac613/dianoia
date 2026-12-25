@@ -18,7 +18,8 @@
 ///   --keep-f32=a,b keeps tensors whose name contains a or b in float32.
 ///   --gpu runs whole tokens on the GPU (Metal or Vulkan) from the cache
 ///   (needs --weights=q8 or q4); --gpu-lib=PATH takes the GPU layer from a
-///   library built elsewhere.
+///   library built elsewhere. --reference-gemm multiplies chunks of tokens
+///   on Metal's slower reference kernels, which match the lab bit for bit.
 ///   --profile (run only) prints where decoding time goes. With --gpu,
 ///   --kernel-profile also times every dispatch by kernel kind, for the
 ///   prompt and for decoding; it runs each in a command buffer of its own
@@ -153,7 +154,9 @@ Future<void> main(List<String> args) async {
     exitCode = 2;
     return;
   }
-  exitCode = await command(_parseFlags(args.sublist(1)));
+  final flags = _parseFlags(args.sublist(1));
+  if (flags['reference-gemm'] == 'true') GpuForward.setMatrixChunks(false);
+  exitCode = await command(flags);
 }
 
 /// Enables the C kernels when [needed] (--weights=q8 or q4, pack,

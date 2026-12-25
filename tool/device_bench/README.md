@@ -35,6 +35,10 @@ second-turn, tool-call and seeded thinking prompts on Metal and the CPU.
 The record lands in `results/iphone_qwen3_<spec>.json`;
 `run_android_qwen3.sh` does the same on an adb device, keeping the store in
 the app's internal storage, into `results/android_qwen3_<spec>.json`.
+`PROMPT_COST=1` times a 512-token prompt instead, on Metal's matrix kernels
+and on the reference kernels in turn, in chunks of 64, 128 and 256 tokens,
+and compares their logits, into
+`results/iphone_qwen3_prompt_cost_<spec>.json`.
 
 `"mode": "audio_input"` in `Documents/bench_config.json` benchmarks streaming
 ASR with a prepared speech bundle and a mono 16 kHz f32le file in Documents.

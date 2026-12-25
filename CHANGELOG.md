@@ -1,5 +1,26 @@
 ## Unreleased
 
+- Metal reads prompts 3.5 to 3.7 times as fast on an M2 Max and 2.7 times
+  on an iPhone 15 Pro Max. Chunks of three or more tokens are multiplied by
+  SIMD-group matrices (`gemm_tiles` in `lab_metal.m`), on the A14, M1 and
+  later. On an M2 Max, 512 tokens go through LFM3-1.7B Q4 at 1,269 tok/s
+  (344 before) and through Qwen3-1.7B Q8 at 1,283 (368 before); with 781
+  prompt tokens, LFM3's first token comes after 0.65 s instead of 2.3 s. A
+  pass of 16 tokens costs four of one, down from nine. The iPhone reads 512
+  tokens through Qwen3-0.6B Q8 at 622 tok/s (229 before); chunks of more
+  than 64 tokens gain it 6% at most, so 64 stays the default.
+- The new kernels add up in another order, so a token's logits differ in
+  the last bits between a chunk and a pass of its own: on the lab's
+  prompts the old and new kernels' logits are within a KL divergence of
+  3e-9, and every greedy token is the same.
+  `GpuForward.setMatrixChunks(false)` (`--reference-gemm` on the command
+  line) selects the old kernels, which `tool/lab_parity.sh` holds to the
+  lab byte for byte.
+- Lab: `chatbench` checks state reuse on kernels that do not depend on how
+  tokens are split into passes. On macOS the check had failed since
+  attention is split by blocks of keys.
+- Lab: `PROMPT_COST=1 tool/device_bench/run_ios_qwen3.sh` times both sets of
+  kernels on an iPhone by chunk size and compares their logits.
 - For long reasoning on small models: `SamplingParams.presencePenalty`
   discourages tokens the reply has already sampled;
   `ChatSession.thinkingBudget` (also on `LocalModel.chat`) closes

@@ -87,6 +87,12 @@ final class TextModel {
   /// kernels, which map the cache. [gpuLib] does too, with the GPU layer of
   /// the library at that path instead of the package's kernels asset.
   ///
+  /// [maxChunk] is how many tokens of a prompt one pass takes. On the GPU a
+  /// pass is one command buffer, which can hold up drawing the screen while
+  /// it runs: on an iPhone 15 Pro Max chunks of 128 or 256 read prompts 6%
+  /// faster at most and keep the GPU two or four times as long. An M2 Max
+  /// gains 10 to 40%.
+  ///
   /// [kvCache] stores the KV cache in float32 or half precision; null takes
   /// [KvCacheFormat.defaultFor] the model where native kernels with a half
   /// cache are loaded (the package's are), [workers] is 0 and there is no

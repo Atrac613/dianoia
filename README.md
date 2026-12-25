@@ -118,15 +118,16 @@ processing are additional work and are not included.
 
 | Target | CPU kernels | GPU | Measured (LFM3-1.7B, QAD Q4_0, GPU) |
 |---|---|---|---|
-| macOS, Apple silicon | NEON `sdot`, Grand Central Dispatch | Metal | M2 Max: ~290 tok/s prompt, ~150 tok/s decode |
-| iOS, A14 or later | NEON `sdot`, Grand Central Dispatch | Metal | iPhone: ~80 tok/s prompt, 29.5 tok/s decode, 0.56 s to first token |
+| macOS, Apple silicon | NEON `sdot`, Grand Central Dispatch | Metal | M2 Max: ~1,270 tok/s prompt, ~150 tok/s decode |
+| iOS, A14 or later | NEON `sdot`, Grand Central Dispatch | Metal | iPhone: ~80 tok/s prompt (not measured since the faster Metal prompt kernels), 29.5 tok/s decode, 0.56 s to first token |
 | Android, arm64 with dotprod | NEON `sdot`, OpenMP | Vulkan 1.2 (int8 dot products where present) | Pixel 8: ~82 tok/s prompt, ~18 tok/s sustained decode |
 | Windows, x86-64 with AVX2 | AVX2, the Windows thread pool | Vulkan 1.2 (Resizable BAR on a discrete GPU) | Radeon RX 6600 XT: ~400-800 tok/s prompt, ~130 tok/s decode |
 | Other targets (lab/CLI) | Dart reference paths | none | Public model loaders require native kernels |
 
-Qwen3-0.6B Q8 decodes at 39-46 tok/s on the iPhone's GPU and 30-33 tok/s on
-the Pixel 8's CPU. On Android the CPU kernels decode Qwen3 faster than
-Vulkan and with less memory, so `InferenceBackend.auto` runs it there; the
+Qwen3-0.6B Q8 reads a 512-token prompt at 622 tok/s and decodes at 40-46
+tok/s on the iPhone's GPU; it decodes at 30-33 tok/s on the Pixel 8's CPU.
+On Android the CPU kernels decode Qwen3 faster than Vulkan and with less
+memory, so `InferenceBackend.auto` runs it there; the
 [Qwen3 support](docs/qwen3_support.md) page has both phones' figures.
 
 Long contexts stay on the GPU: past what threadgroup memory holds for one
@@ -136,10 +137,11 @@ Qwen3 Q8 reads a long prompt, then decodes 64 tokens after it, at:
 
 | Model | 16,000 tokens | 32,600 tokens |
 |---|---|---|
-| Qwen3-0.6B | 191 tok/s prompt, 34.2 tok/s decode | 115 tok/s prompt, 20.1 tok/s decode |
-| Qwen3-1.7B | 127 tok/s prompt, 26.9 tok/s decode | 91 tok/s prompt, 16.9 tok/s decode |
+| Qwen3-0.6B | 286 tok/s prompt, 62.9 tok/s decode | 152 tok/s prompt, 31.8 tok/s decode |
+| Qwen3-1.7B | 257 tok/s prompt, 45.3 tok/s decode | 139 tok/s prompt, 23.7 tok/s decode |
 
-The prompt rate is the whole prompt's average, in chunks of 64 tokens.
+The prompt rate is the whole prompt's average, in chunks of 64 tokens, with
+the half KV cache; at this length attention takes most of the time.
 
 Apps should check `LocalModel.isSupported` before offering model downloads.
 
@@ -148,11 +150,14 @@ matrix products equal arm64's bit for bit. On its CPU alone (Core
 i3-12100F, 4 threads) the Windows PC above prompts at ~26 tok/s and
 decodes at ~22 tok/s.
 
-Text state reuse is exact: a conversation that continues from a saved
-checkpoint, in memory or in a state file, reproduces the logits of a run from
-scratch bit for bit. Warming the system prompt and tool catalog avoids feeding
-their tokens again. Recorded text workloads reached 0.3 s to the first token on
-a Pixel 8 and 0.56 s on an iPhone; latency depends on the prompt and hardware.
+Text state reuse is exact: a checkpoint, in memory or in a state file,
+restores the model's state bit for bit. A conversation that continues from
+it gives the logits of a run from scratch, up to float32 rounding: Metal adds
+up a chunk of tokens in another order than a single token. On the reference
+kernels, which do not, `dianoia chatbench` checks the two bit for bit. Warming
+the system prompt and tool catalog avoids feeding their tokens again. Recorded
+text workloads reached 0.3 s to the first token on a Pixel 8 and 0.56 s on an
+iPhone; latency depends on the prompt and hardware.
 
 VL follow-ups reuse projected image features and the language state for the
 matching conversation prefix. macOS CPU/Metal image inference and physical
@@ -492,7 +497,10 @@ tool/lab_parity.sh        # bit-for-bit against dart-llm-lab (macOS)
 `tool/lab_parity.sh` is the safety net while the lab's code becomes a
 library: it runs the lab's CLI and this one on the lab's reference prompts,
 on the CPU and on the GPU with Q8 and Q4 weights, and requires every hidden
-state, logit and token to match byte for byte.
+state, logit and token to match byte for byte. On the GPU it runs the
+reference matrix kernels (`--reference-gemm`); the faster ones Metal uses by
+default round differently, and `test/gpu_matrix_chunks_test.dart` holds them
+to the reference.
 
 ## Troubleshooting
 

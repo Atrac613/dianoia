@@ -10,6 +10,8 @@
 #   REINSTALL=1 tool/device_bench/run_ios_qwen3.sh   # download again
 #   VERIFY_COST=1 tool/device_bench/run_ios_qwen3.sh # n-token pass times
 #     of 0.6B and 1.7B, for speculative decoding (qwen3VerifyCost)
+#   PROMPT_COST=1 tool/device_bench/run_ios_qwen3.sh # prompt speed of the
+#     matrix and reference kernels by chunk size (qwen3PromptCost)
 #   CONTEXT_COST=1 tool/device_bench/run_ios_qwen3.sh # decode times deep
 #     into the cache, float32 and half KV caches (qwen3ContextCost);
 #     CONTEXT_COMPARE=split times attention whole and split instead
@@ -33,12 +35,13 @@ xcrun devicectl device install app --device "$DEVICE" "$APP/build/ios/iphoneos/R
 staging="$(mktemp -d)"
 trap 'rm -rf "${staging:?}"' EXIT
 flag() { [[ -n "${1:-}" ]] && echo true || echo false; }
-if [[ -n "${VERIFY_COST:-}" && -n "${CONTEXT_COST:-}" ]]; then
-  echo "VERIFY_COST and CONTEXT_COST are separate runs" >&2
+modes=("${VERIFY_COST:+1}" "${CONTEXT_COST:+1}" "${PROMPT_COST:+1}")
+if [[ "$(printf '%s' "${modes[@]}")" == 11* ]]; then
+  echo "VERIFY_COST, CONTEXT_COST and PROMPT_COST are separate runs" >&2
   exit 1
 fi
-printf '{"mode": "qwen3", "spec": "%s", "reinstall": %s, "verify_cost": %s, "context_cost": %s, "context_compare": "%s", "build": "%s"}\n' \
-  "$SPEC" "${REINSTALL:-false}" "$(flag "${VERIFY_COST:-}")" "$(flag "${CONTEXT_COST:-}")" "${CONTEXT_COMPARE:-kv}" "$(git -C "$ROOT" describe --always --dirty)" >"$staging/bench_config.json"
+printf '{"mode": "qwen3", "spec": "%s", "reinstall": %s, "verify_cost": %s, "context_cost": %s, "prompt_cost": %s, "context_compare": "%s", "build": "%s"}\n' \
+  "$SPEC" "${REINSTALL:-false}" "$(flag "${VERIFY_COST:-}")" "$(flag "${CONTEXT_COST:-}")" "$(flag "${PROMPT_COST:-}")" "${CONTEXT_COMPARE:-kv}" "$(git -C "$ROOT" describe --always --dirty)" >"$staging/bench_config.json"
 xcrun devicectl device copy to "${container[@]}" --source "$staging/bench_config.json" \
   --destination Documents/bench_config.json >/dev/null
 
@@ -67,6 +70,8 @@ if [[ -n "${VERIFY_COST:-}" ]]; then
   out="$APP/results/iphone_qwen3_verify_cost.json"
 elif [[ -n "${CONTEXT_COST:-}" ]]; then
   out="$APP/results/iphone_qwen3_context_${CONTEXT_COMPARE:-kv}_$SPEC.json"
+elif [[ -n "${PROMPT_COST:-}" ]]; then
+  out="$APP/results/iphone_qwen3_prompt_cost_$SPEC.json"
 else
   out="$APP/results/iphone_qwen3_$SPEC.json"
 fi

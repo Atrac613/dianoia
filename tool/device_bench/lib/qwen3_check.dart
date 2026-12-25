@@ -72,6 +72,12 @@ Future<void> qwen3Check(
     );
     return;
   }
+  if (config['prompt_cost'] == true) {
+    final costs = <String, Object?>{};
+    record['prompt_cost'] = costs;
+    await qwen3PromptCost(bundle, log, into: costs, save: save);
+    return;
+  }
   if (config['verify_cost'] == true) {
     if (config['gpu_profile'] == true) {
       throw ArgumentError('verify_cost and gpu_profile are separate runs');
@@ -298,6 +304,95 @@ Future<Map<String, Object?>> qwen3VerifyCost(
     }
   }
   return result;
+}
+
+/// Prompt speed on the GPU with chunks of [chunks] tokens: Metal's
+/// SIMD-group matrices against the reference kernels
+/// (GpuForward.setMatrixChunks), pass by pass in turn, so that a phone
+/// heating up slows them alike. `chunk_ms` is how long one command buffer
+/// keeps the GPU, which can hold up drawing the screen. `logits` compares the last token's
+/// between the two: the divergence of the matrix kernels', whether the top
+/// token is the same, and whether every chunk size gives the same bits.
+/// Fills [into] chunk size by chunk size, calling [save] after each.
+Future<void> qwen3PromptCost(
+  String bundle,
+  void Function(String) log, {
+  required Map<String, Object?> into,
+  required void Function() save,
+  List<int> chunks = const [64, 128, 256],
+  int tokens = 512,
+  int reps = 5,
+}) async {
+  if (!NativeKernels.isLoaded) NativeKernels.load(null, threads: 4);
+  final config = TextModelConfig.load(bundle);
+  final prompt = [for (var i = 0; i < tokens; i++) 1000 + (7 * i) % 9000];
+  into['prompt_tokens'] = tokens;
+  Float32List? firstChunkLogits;
+  for (final chunk in chunks) {
+    final model = await TextModel.load(
+      bundle,
+      maxSeq: tokens,
+      maxChunk: chunk,
+      weights: WeightFormat.q8,
+      q8CachePath: '$bundle/${quantizedCacheName(config, WeightFormat.q8)}',
+      gpu: true,
+    );
+    final matrixChunks = GpuForward.matrixChunks;
+    final variants = [('reference', false), if (matrixChunks) ('matrix', true)];
+    final times = {for (final (name, _) in variants) name: <double>[]};
+    final logits = <String, Float32List>{};
+    final thermal = [GpuForward.thermalState];
+    try {
+      for (var r = -1; r < reps; r++) {
+        for (final (name, matrices) in variants) {
+          GpuForward.setMatrixChunks(matrices);
+          await model.reset();
+          final sw = Stopwatch()..start();
+          await model.forward(prompt);
+          if (r >= 0) times[name]!.add(sw.elapsedMicroseconds / 1000);
+          logits[name] ??= Float32List.fromList(model.logits);
+        }
+      }
+    } finally {
+      GpuForward.setMatrixChunks(matrixChunks);
+      await model.close();
+    }
+    thermal.add(GpuForward.thermalState);
+    final row = <String, Object?>{'thermal': thermal};
+    for (final MapEntry(key: name, value: ms) in times.entries) {
+      ms.sort();
+      final median = ms[ms.length ~/ 2];
+      row[name] = {
+        'median_ms': median,
+        'best_ms': ms.first,
+        'tok_per_s': tokens / median * 1000,
+        'chunk_ms': median * chunk / tokens,
+      };
+    }
+    if ((logits['reference'], logits['matrix']) case (
+      final reference?,
+      final matrix?,
+    )) {
+      final first = firstChunkLogits ??= matrix;
+      row['logits'] = {
+        'kl': klDivergence(reference, matrix),
+        'same_top': argmaxToken(reference) == argmaxToken(matrix),
+        'same_bits_as_chunk_${chunks.first}': _sameBits(first, matrix),
+      };
+    }
+    into['chunk_$chunk'] = row;
+    log('chunks of $chunk: $row');
+    save();
+  }
+}
+
+bool _sameBits(Float32List a, Float32List b) {
+  final x = Uint32List.sublistView(a), y = Uint32List.sublistView(b);
+  if (x.length != y.length) return false;
+  for (var i = 0; i < x.length; i++) {
+    if (x[i] != y[i]) return false;
+  }
+  return true;
 }
 
 /// One-token decode times deeper and deeper into the cache, on the GPU and

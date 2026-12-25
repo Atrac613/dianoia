@@ -19,7 +19,9 @@ model and the graph; native code does only arithmetic.
 - Run `dart format .`, `dart analyze` and `dart test` after meaningful
   changes. On an Apple silicon Mac with dart-llm-lab checked out next to
   this repository, also run `tool/lab_parity.sh`: changes that are not meant
-  to alter arithmetic must keep every dump byte-identical to the lab.
+  to alter arithmetic must keep every dump byte-identical to the lab. It
+  runs Metal's reference matrix kernels; the default ones are held to those
+  by `test/gpu_matrix_chunks_test.dart`.
 - Never commit model weights, caches (`*.cache`), state files or `build/`.
 - Code, comments, docs and commit messages are in English. `FOR_ME.md` is
   the exception: a Japanese narrative of the project for its owner.

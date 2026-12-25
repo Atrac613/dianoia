@@ -1,0 +1,77 @@
+{
+  "started": "2026-12-25T22:48:31.188129",
+  "os": "Version 27.3 (Build 24C69)",
+  "build": "v0.6.0-84-g10fe932-dirty",
+  "spec": "qwen3-0.6b-q8-23749fe",
+  "install": {
+    "download_s": 52.822,
+    "import_s": 3.289999999999999,
+    "total_s": 56.112,
+    "bundle_files": {
+      "model.safetensors": 273432,
+      "config.json": 726,
+      "tokenizer.json": 11422654,
+      "LICENSE": 11343,
+      "generation_config.json": 239,
+      "qwen3-q8.cache": 671531008
+    }
+  },
+  "prompt_cost": {
+    "prompt_tokens": 512,
+    "chunk_64": {
+      "thermal": [
+        0,
+        0
+      ],
+      "reference": {
+        "median_ms": 2233.723,
+        "best_ms": 2170.288,
+        "tok_per_s": 229.21373867753522,
+        "chunk_ms": 279.215375
+      },
+      "matrix": {
+        "median_ms": 822.841,
+        "best_ms": 806.811,
+        "tok_per_s": 622.2344292518238,
+        "chunk_ms": 102.855125
+      }
+    },
+    "chunk_128": {
+      "thermal": [
+        0,
+        0
+      ],
+      "reference": {
+        "median_ms": 2404.966,
+        "best_ms": 2374.242,
+        "tok_per_s": 212.8928226012343,
+        "chunk_ms": 601.2415
+      },
+      "matrix": {
+        "median_ms": 773.819,
+        "best_ms": 766.357,
+        "tok_per_s": 661.6534357517714,
+        "chunk_ms": 193.45475
+      }
+    },
+    "chunk_256": {
+      "thermal": [
+        0,
+        1
+      ],
+      "reference": {
+        "median_ms": 2508.467,
+        "best_ms": 2480.724,
+        "tok_per_s": 204.10872457162083,
+        "chunk_ms": 1254.2335
+      },
+      "matrix": {
+        "median_ms": 786.406,
+        "best_ms": 774.598,
+        "tok_per_s": 651.0631912777878,
+        "chunk_ms": 393.203
+      }
+    }
+  },
+  "finished": true
+}
