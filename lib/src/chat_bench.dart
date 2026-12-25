@@ -27,8 +27,11 @@ const benchSystemPrompt =
     'You are an assistant on the user\'s phone. Answer briefly. When the '
     'user asks for an action or for live information, call a tool.';
 
-const _toolResult =
-    '{"city": "Paris", "temperature_c": 18, "condition": "light rain"}';
+const _toolMessage = {
+  'role': 'tool',
+  'content':
+      '{"city": "Paris", "temperature_c": 18, "condition": "light rain"}',
+};
 
 /// One call with the expected name whose every expected argument contains
 /// one of its fragments, ignoring case; a null [expect] wants no call.
@@ -81,57 +84,25 @@ Future<Map<String, Object?>> chatBench(
   };
   String ms(double s) => '${(s * 1000).toStringAsFixed(0)} ms';
 
-  // Reuse must give the logits of a from-scratch run, bit for bit: a
-  // conversation started from the warmed-up block, and a tool result
-  // continued in place. A reply's tokens came one at a time, where a
-  // from-scratch run takes them in chunks, so the check holds the kernels to
-  // those that compute both alike.
+  // The reference kernels are a setting of the whole process: whatever stops
+  // the check, later runs get the earlier selection back.
   final restoreKernels = _useReferenceKernels(model);
-  session.keepPromptLogits = true;
-  await model.reset();
-  await session.warmUp();
-  session.clear();
-  const toolResult = {'role': 'tool', 'content': _toolResult};
-  await session.send(user(0));
-  final reusedLogits = session.promptLogits!;
-  await session.send(toolResult);
-  final continuedLogits = session.promptLogits!;
-  session.keepPromptLogits = false;
-  final roundTrip = session.messages.sublist(0, 3);
-  final scratch = await _fromScratch(model, session, [user(0)]);
-  var identical =
-      _same(scratch, reusedLogits) &&
-      _same(await _fromScratch(model, session, roundTrip), continuedLogits);
-
-  // The same block saved to a file and loaded back, as at a later start.
-  await model.reset();
-  await session.warmUp();
-  var sw = Stopwatch()..start();
-  await model.saveState(statePath);
-  final saveSeconds = sw.elapsedMicroseconds / 1e6;
-  final stateBytes = File(statePath).lengthSync();
-  await model.reset();
-  sw = Stopwatch()..start();
-  final loaded = await session.warmUp(statePath: statePath);
-  final loadSeconds = sw.elapsedMicroseconds / 1e6;
-  session
-    ..clear()
-    ..keepPromptLogits = true;
-  await session.send(user(0));
-  session.keepPromptLogits = false;
-  identical = identical && loaded && _same(scratch, session.promptLogits!);
+  final _ReuseCheck reuse;
+  try {
+    reuse = await _checkReuse(model, session, user(0), statePath);
+  } finally {
+    restoreKernels();
+  }
   log(
     'Reused state, from memory and from a file, gives the from-scratch '
-    'logits: ${identical ? 'bit for bit' : 'NO, THEY DIFFER'}',
+    'logits: ${reuse.identical ? 'bit for bit' : 'NO, THEY DIFFER'}',
   );
   log(
     'State file of the system and tools block: '
-    '${(stateBytes / 1e6).toStringAsFixed(1)} MB, saved in '
-    '${ms(saveSeconds)}, loaded in ${ms(loadSeconds)}'
-    '${loaded ? '' : ' (NOT LOADED)'}',
+    '${(reuse.stateBytes / 1e6).toStringAsFixed(1)} MB, saved in '
+    '${ms(reuse.saveSeconds)}, loaded in ${ms(reuse.loadSeconds)}'
+    '${reuse.loaded ? '' : ' (NOT LOADED)'}',
   );
-
-  restoreKernels();
 
   // Cold: nothing to reuse.
   await model.reset();
@@ -143,7 +114,7 @@ Future<Map<String, Object?>> chatBench(
     '${ms(cold.prefillSeconds)}',
   );
   await model.reset();
-  sw = Stopwatch()..start();
+  final sw = Stopwatch()..start();
   await session.warmUp();
   final warmUpSeconds = sw.elapsedMicroseconds / 1e6;
   log('Warm-up of the system and tools block: ${ms(warmUpSeconds)}');
@@ -168,7 +139,7 @@ Future<Map<String, Object?>> chatBench(
   }
   session.clear();
   final first = await session.send(user(0));
-  final afterTool = await session.send(toolResult);
+  final afterTool = await session.send(_toolMessage);
   final ttfts = [for (final r in runs) r['ttft_s'] as double]..sort();
   log(
     'Warm requests: ${cases.length} conversations, first token after '
@@ -182,13 +153,13 @@ Future<Map<String, Object?>> chatBench(
     'reply: ${afterTool.text.replaceAll('\n', ' ')}',
   );
   return {
-    'identical_logits': identical,
+    'identical_logits': reuse.identical,
     'prefix_tokens': session.prefix.length,
     'cold': {'prompt_tokens': cold.promptTokens, 'ttft_s': cold.prefillSeconds},
     'warm_up_s': warmUpSeconds,
-    'state_bytes': stateBytes,
-    'state_save_s': saveSeconds,
-    'state_load_s': loadSeconds,
+    'state_bytes': reuse.stateBytes,
+    'state_save_s': reuse.saveSeconds,
+    'state_load_s': reuse.loadSeconds,
     'warm': runs,
     'warm_ttft_median_s': ttfts[ttfts.length ~/ 2],
     'passed': passed,
@@ -200,6 +171,66 @@ Future<Map<String, Object?>> chatBench(
       'reply': afterTool.text,
     },
   };
+}
+
+typedef _ReuseCheck = ({
+  bool identical,
+  bool loaded,
+  int stateBytes,
+  double saveSeconds,
+  double loadSeconds,
+});
+
+/// Whether reuse gives the logits of a from-scratch run, bit for bit: a
+/// conversation started from the warmed-up block, a tool result continued in
+/// place, and the block saved to [statePath] and loaded back. A reply's
+/// tokens came one at a time, where a from-scratch run takes them in chunks,
+/// so this needs kernels that compute both alike ([_useReferenceKernels]).
+Future<_ReuseCheck> _checkReuse(
+  TextModel model,
+  ChatSession session,
+  Map<String, Object?> question,
+  String statePath,
+) async {
+  session.keepPromptLogits = true;
+  await model.reset();
+  await session.warmUp();
+  session.clear();
+  await session.send(question);
+  final reusedLogits = session.promptLogits!;
+  await session.send(_toolMessage);
+  final continuedLogits = session.promptLogits!;
+  session.keepPromptLogits = false;
+  final roundTrip = session.messages.sublist(0, 3);
+  final scratch = await _fromScratch(model, session, [question]);
+  var identical =
+      _same(scratch, reusedLogits) &&
+      _same(await _fromScratch(model, session, roundTrip), continuedLogits);
+
+  // The same block saved to a file and loaded back, as at a later start.
+  await model.reset();
+  await session.warmUp();
+  var sw = Stopwatch()..start();
+  await model.saveState(statePath);
+  final saveSeconds = sw.elapsedMicroseconds / 1e6;
+  final stateBytes = File(statePath).lengthSync();
+  await model.reset();
+  sw = Stopwatch()..start();
+  final loaded = await session.warmUp(statePath: statePath);
+  final loadSeconds = sw.elapsedMicroseconds / 1e6;
+  session
+    ..clear()
+    ..keepPromptLogits = true;
+  await session.send(question);
+  session.keepPromptLogits = false;
+  identical = identical && loaded && _same(scratch, session.promptLogits!);
+  return (
+    identical: identical,
+    loaded: loaded,
+    stateBytes: stateBytes,
+    saveSeconds: saveSeconds,
+    loadSeconds: loadSeconds,
+  );
 }
 
 /// Selects kernels that compute a token the same alone and in a chunk: not
