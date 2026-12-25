@@ -147,7 +147,9 @@ Decode speed on Metal, M2 Max, short prompts:
 | Qwen3-0.6B | ~210 tok/s | ~250 tok/s |
 | Qwen3-1.7B | ~115 tok/s | |
 
-Qwen3-1.7B Q8 prefills the 539-token prompt in 1.5 s on Metal.
+A 512-token prompt goes through Qwen3-1.7B Q8 in 0.40 s on Metal
+(1,283 tok/s) and through 0.6B in 0.19 s (2,691 tok/s), in chunks of 64
+tokens.
 
 ### On phones
 
@@ -159,17 +161,24 @@ thinking, and check each reply. iPhone 15 Pro Max (A17 Pro) and Pixel 8
 
 | | iPhone 0.6B | Pixel 8 0.6B | iPhone 1.7B | Pixel 8 1.7B |
 |---|---:|---:|---:|---:|
-| Download, import | 57 s, 3.0 s | 83 s, 3.8 s | 128 s, 6.0 s | 16 s import |
-| Load: GPU, CPU | 0.86 s, 0.31 s | 2.4 s, 0.39 s | 0.85 s, 0.20 s | 4.0 s, 1.1 s |
-| Decode, GPU (Metal, Vulkan) | 39-46 tok/s | 20-27 tok/s | 15-18 tok/s | 8-10 tok/s |
-| Decode, CPU | 34-39 tok/s | 30-32 tok/s | 16-19 tok/s | 7-8 tok/s |
-| Footprint, GPU / CPU | 680 / 240 MB | 2.1 GB / 1.0 GB | 0.9 GB / 210 MB | 3.9 / 2.1 GB |
+| Download, import | 53 s, 3.3 s | 83 s, 3.8 s | 128 s, 6.0 s | 16 s import |
+| Load: GPU, CPU | 0.26 s, 0.24 s | 2.4 s, 0.39 s | 0.85 s, 0.20 s | 4.0 s, 1.1 s |
+| Decode, GPU (Metal, Vulkan) | 40-46 tok/s | 20-27 tok/s | 15-18 tok/s | 8-10 tok/s |
+| Decode, CPU | 38-40 tok/s | 30-32 tok/s | 16-19 tok/s | 7-8 tok/s |
+| Footprint, GPU / CPU | 700 / 230 MB | 2.1 GB / 1.0 GB | 0.9 GB / 210 MB | 3.9 / 2.1 GB |
+
+The iPhone's 0.6B column is from December 2026, with the matrix kernels for
+prompts and the half-precision KV cache; the others are from November,
+before both.
 
 Every check passes on both phones and both backends: Tokyo, then Paris
 reusing the first turn's 20 common tokens, and `get_weather(city: Paris)`.
-Thinking reaches 391 on both GPUs. The iPhone's runs match the Mac's token
-for token (998 tokens for 0.6B, 1,699 for 1.7B), while Vulkan's arithmetic
-takes the sampler down other paths (588 and 2,732 tokens). The Pixel 8's
+Thinking reaches 391 on both GPUs. With a float32 KV cache the iPhone's
+runs matched the Mac's token for token (998 tokens for 0.6B, 1,699 for
+1.7B), while Vulkan's arithmetic takes the sampler down other paths (588 and
+2,732 tokens). With the half cache the two Apple GPUs part ways as well:
+0.6B thinks for 1,139 tokens on the iPhone and 704 on the M2 Max, on either
+set of matrix kernels. The Pixel 8's
 Mali GPU still decodes Qwen3-0.6B a little slower than the CPU. It was half
 the CPU's speed (12-16 tok/s) while Dart read the logits in the GPU's
 buffer, which is uncached for the CPU on a phone: an argmax over Qwen3's
@@ -194,6 +203,30 @@ twice as fast (169 tokens in 1.1 s against 2.2 s on 0.6B), so an app whose
 prompts are long can ask for `InferenceBackend.gpu`. LFM3 and other
 platforms keep the GPU.
 
+#### Prompts on the iPhone
+
+`PROMPT_COST=1 tool/device_bench/run_ios_qwen3.sh` reads a 512-token prompt
+through 0.6B, with Metal's matrix kernels and the reference kernels they
+replaced in turn (medians of five, iPhone 15 Pro Max, cool):
+
+| Tokens per chunk | Reference | Matrix | One chunk, matrix |
+|---|---:|---:|---:|
+| 64 (default) | 229 tok/s | 622 tok/s | 103 ms |
+| 128 | 213 tok/s | 662 tok/s | 193 ms |
+| 256 | 204 tok/s | 651 tok/s | 393 ms |
+
+A chunk is one command buffer, which can hold up drawing the screen while it
+runs (dropped frames were not measured). Larger chunks, worth 10 to 40% on
+the Mac, gain the phone 6% at most and keep the GPU two and four times as
+long, so 64 stays the default. On a
+hot phone (`iphone_qwen3_prompt_cost_0.6b_hot.json`) 64 kept its speed and
+256 fell to 532 tok/s.
+
+The two sets of kernels agree on the phone as on the Mac: the logits after
+the prompt are within a KL divergence of 4e-8, the matrix kernels give the
+same bits for every chunk size, and the seeded thinking above is the same
+text.
+
 ### Speculative decoding
 
 Speculative decoding, with 0.6B drafting tokens for 1.7B to verify in one
@@ -208,6 +241,9 @@ tool/device_bench/run_ios_qwen3.sh`), in ms:
 | 1.7B, Metal | 58 | 72 | 73 | 76 | 121 |
 | 1.7B, CPU | 61 | 85 | 111 | 137 | 245 |
 | 0.6B, Metal | 22 | 29 | 31 | 32 | 46 |
+
+These are from before the matrix kernels, which make Metal's passes of three
+tokens and more cheaper; the phone has not repeated them.
 
 Metal verifies four tokens for 1.3 times one, but each drafted token costs
 22 ms, more than a third of the target's step. At 76% the best draft length
