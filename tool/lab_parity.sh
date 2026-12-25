@@ -9,6 +9,11 @@
 # Q8 kernels and on the GPU with Q8 and Q4 weights. macOS on Apple silicon
 # only (Metal).
 #
+# On the GPU dianoia multiplies chunks of tokens by SIMD-group matrices, which
+# add up in another order than the lab, so the check runs it with
+# --reference-gemm, the lab's kernels. test/gpu_matrix_chunks_test.dart holds
+# the default kernels to the reference.
+#
 #   tool/lab_parity.sh [chat long]
 #   LAB=/path/to/dart-llm-lab MODEL=/path/to/LFM3-1.7B tool/lab_parity.sh
 set -euo pipefail
@@ -68,7 +73,8 @@ for c in "${CASES[@]}"; do
     echo "== $c: GPU, $w weights"
     "${LAB_CLI[@]}" "${common[@]}" --out="$OUT/$c/lab_gpu_$w" --weights="$w" "${LAB_NATIVE[@]}" \
       --gpu-lib="$OUT/lab/liblab_metal.dylib" >/dev/null
-    "${DN_CLI[@]}" "${common[@]}" --out="$OUT/$c/dianoia_gpu_$w" --weights="$w" --gpu >/dev/null
+    "${DN_CLI[@]}" "${common[@]}" --out="$OUT/$c/dianoia_gpu_$w" --weights="$w" --gpu \
+      --reference-gemm >/dev/null
     compare "$OUT/$c/lab_gpu_$w" "$OUT/$c/dianoia_gpu_$w"
   done
 done

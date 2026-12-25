@@ -88,6 +88,9 @@ external int _liveBuffers();
 @Native<Void Function(Int64)>(symbol: 'lab_gpu_set_decode_rows', isLeaf: true)
 external void _setDecodeRows(int rows);
 
+@Native<Int64 Function(Int64)>(symbol: 'lab_gpu_set_gemm_tiles', isLeaf: true)
+external int _setGemmTiles(int on);
+
 @Native<Int64 Function(Int64)>(symbol: 'lab_gpu_set_q8_group', isLeaf: true)
 external int _setQ8Group(int invocations);
 
@@ -618,7 +621,8 @@ final class GpuForward {
   /// token sees [attentionSplitFrom] keys or more; others give each
   /// (query head, token) one workgroup that walks every key. The split sums
   /// in another order, so it starts beyond the lab's reference prompts:
-  /// shorter passes stay bit-identical to the lab.
+  /// shorter passes stay bit-identical to the lab (with the reference
+  /// matrix kernels, [setMatrixChunks]).
   static const attentionSplitTokens = 8;
 
   /// See [attentionSplitTokens]. 0 turns the split off, the default except
@@ -753,6 +757,17 @@ final class GpuForward {
 
   /// Returns [decodeRows] to the backend's default.
   static void restoreDecodeRowsDefault() => _setDecodeRows(-1);
+
+  /// Whether a chunk of three or more tokens is multiplied by Metal's
+  /// SIMD-group matrices, the default where the GPU has them (A14 and M1
+  /// on). Off selects the reference: several times slower, but each token's
+  /// products equal the one-token kernels', and the lab's, bit for bit.
+  /// Returns whether the matrices are in use now: never on Vulkan, which has
+  /// one chunk kernel.
+  static bool setMatrixChunks(bool on) => _setGemmTiles(on ? 1 : 0) == 1;
+
+  /// See [setMatrixChunks].
+  static bool get matrixChunks => _setGemmTiles(-1) == 1;
 
   /// Q8 decode workgroup size on Vulkan; false if unsupported (Metal too).
   static bool setQ8Workgroup(int invocations) =>

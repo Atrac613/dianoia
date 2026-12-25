@@ -711,6 +711,9 @@ LAB_EXPORT void lab_gpu_set_decode_rows(int64_t rows) {
   }
 }
 
+// Metal's faster chunk kernels (lab_metal.m); there are none here.
+LAB_EXPORT int64_t lab_gpu_set_gemm_tiles(int64_t on) { (void)on; return 0; }
+
 // Q8 decode only. Return zero for unsupported sizes, without changing it.
 LAB_EXPORT int64_t lab_gpu_set_q8_group(int64_t invocations) {
   for (int i = 0; i < 3; i++) {

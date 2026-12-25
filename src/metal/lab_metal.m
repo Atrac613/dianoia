@@ -300,6 +300,126 @@ DECODE_GEMV(gemv_q8_r4, gemv_q8_rows<4>, char, float)
 DECODE_GEMV(gemv_q4_r2, gemv_q4_rows<2>, uint4, half)
 DECODE_GEMV(gemv_q4_r4, gemv_q4_rows<4>, uint4, half)
 
+// Weights 8g..8g+7 of a block of 32, dequantized; `at` counts blocks.
+static inline float2x4 weights8(device const char* qs, device const float* scales, uint at,
+                                ushort g) {
+  device const char4* q = (device const char4*)(qs + (ulong)at * 32 + g * 8);
+  const float d = scales[at];
+  return float2x4(float4(q[0]) * d, float4(q[1]) * d);
+}
+
+static inline float2x4 weights8(device const uchar4* qs, device const half* scales, uint at,
+                                ushort g) {
+  device const uchar4* q = qs + (ulong)at * 4 + (g & 1) * 2;
+  const uchar shift = uchar((g >> 1) * 4);  // weights 16..31 are the high nibbles
+  const float d = float(scales[at]);
+  return float2x4((float4((q[0] >> shift) & 15) - 8.0f) * d,
+                  (float4((q[1] >> shift) & 15) - 8.0f) * d);
+}
+
+// Y = X W^T for n tokens on SIMD-group matrices, several times faster than
+// gemm_q8 and gemm_q4. A threadgroup owns 8 * RB * SR rows by 8 * TB * ST
+// tokens, and each of its SR * ST SIMD groups RB x TB of the 8x8 products.
+// For every block of 32 columns the threads together dequantize the rows'
+// weights and copy the tokens' inputs into threadgroup memory, so each
+// weight is decoded once for all of the tokens.
+//
+// Every (row, token) adds up its columns 8 at a time from the first to the
+// last, in every shape of tile and at every place in one, and what lies
+// past the last row or token counts as zero. So a token's result does not
+// depend on the chunk it came in. It is not gemv's to the last bit, which
+// adds the columns up in another order; gemm_q8 and gemm_q4 are.
+//
+// The 16-bit indices, the pointers that step from product to product and the
+// layout that puts a SIMD group's tiles side by side are a fifth of the
+// speed on an M2 Max. Holding the tiles in half gained nothing more.
+template <typename QS, typename SCALE, ushort RB, ushort TB, ushort SR, ushort ST>
+kernel void gemm_tiles(device const QS* qs [[buffer(0)]],
+                       device const SCALE* scales [[buffer(1)]],
+                       device const float* x [[buffer(2)]],
+                       device float* y [[buffer(3)]],
+                       constant GemmParams& p [[buffer(4)]],
+                       uint2 group [[threadgroup_position_in_grid]],
+                       ushort tid [[thread_index_in_threadgroup]],
+                       ushort simd [[simdgroup_index_in_threadgroup]],
+                       ushort lane [[thread_index_in_simdgroup]]) {
+  constexpr ushort THREADS = 32 * SR * ST;
+  constexpr ushort ROWS = 8 * RB * SR, TOKENS = 8 * TB * ST;
+  // The threads fill in 8 values at a time, 4 such pieces per row or token.
+  constexpr ushort ROW_TRIPS = (ROWS * 4 + THREADS - 1) / THREADS;
+  constexpr ushort TOKEN_TRIPS = (TOKENS * 4 + THREADS - 1) / THREADS;
+  threadgroup float weights[ROWS * 32];   // 8x8 tiles [column / 8][row / 8], of W^T
+  threadgroup float inputs[TOKENS * 32];  // 8x8 tiles [column / 8][token / 8]
+  const uint row0 = group.x * ROWS, t0 = group.y * TOKENS;
+  const uint rows = p.rows, cols = p.cols, n = p.n;
+  const uint blocks = cols / 32;
+  const ushort firstRow = simd % SR * RB, firstToken = simd / SR * TB;  // in tiles
+  simdgroup_float8x8 acc[TB * RB];
+  for (ushort i = 0; i < TB * RB; i++) acc[i] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  for (uint b = 0; b < blocks; b++) {
+    for (ushort i = 0; i < ROW_TRIPS; i++) {
+      const ushort piece = tid + i * THREADS, r = piece / 4, g = piece % 4;
+      if (r >= ROWS) break;
+      float2x4 w = float2x4(0.0f);
+      if (row0 + r < rows) w = weights8(qs, scales, (row0 + r) * blocks + b, g);
+      threadgroup float* out = weights + (g * (ROWS / 8) + r / 8) * 64 + r % 8;
+      for (ushort k = 0; k < 8; k++) out[k * 8] = w[k / 4][k % 4];
+    }
+    for (ushort i = 0; i < TOKEN_TRIPS; i++) {
+      const ushort piece = tid + i * THREADS, t = piece / 4, g = piece % 4;
+      if (t >= TOKENS) break;
+      float2x4 v = float2x4(0.0f);
+      if (t0 + t < n) {
+        v = *(device const float2x4*)(x + (ulong)(t0 + t) * cols + b * 32 + g * 8);
+      }
+      *(threadgroup float2x4*)(inputs + (g * (TOKENS / 8) + t / 8) * 64 + t % 8 * 8) = v;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup const float* wp = weights + firstRow * 64;
+    threadgroup const float* vp = inputs + firstToken * 64;
+    for (ushort g = 0; g < 4; g++) {
+      simdgroup_float8x8 w[RB], v[TB];
+      for (ushort j = 0; j < RB; j++) simdgroup_load(w[j], wp + j * 64, 8);
+      for (ushort i = 0; i < TB; i++) simdgroup_load(v[i], vp + i * 64, 8);
+      for (ushort i = 0; i < TB * RB; i++) {
+        simdgroup_multiply_accumulate(acc[i], v[i / RB], w[i % RB], acc[i]);
+      }
+      wp += ROWS * 8;
+      vp += TOKENS * 8;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  threadgroup float* scratch = weights + simd * 64;  // the weights are done with
+  for (ushort i = 0; i < TB * RB; i++) {
+    const uint t = t0 + (firstToken + i / RB) * 8, r = row0 + (firstRow + i % RB) * 8;
+    if (t >= n || r >= rows) continue;
+    device float* out = y + (ulong)t * rows + r;
+    if (t + 8 <= n && r + 8 <= rows) {
+      simdgroup_store(acc[i], out, rows);
+      continue;
+    }
+    // A tile over the edge: only its real rows and tokens.
+    simdgroup_store(acc[i], scratch, 8);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    for (ushort e = lane; e < 64; e += 32) {
+      if (t + e / 8 < n && r + e % 8 < rows) out[(ulong)(e / 8) * rows + e % 8] = scratch[e];
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+  }
+}
+
+// kGemmTiles in the host code lists the same shapes.
+#define GEMM_TILES(NAME, QS, SCALE, RB, TB, SR, ST)                           \
+  typedef decltype(gemm_tiles<QS, SCALE, RB, TB, SR, ST>) NAME##_t;           \
+  template [[host_name(#NAME)]] kernel NAME##_t gemm_tiles<QS, SCALE, RB, TB, SR, ST>;
+
+GEMM_TILES(gemm_q8_32x8, char, float, 1, 1, 4, 1)
+GEMM_TILES(gemm_q8_32x32, char, float, 2, 2, 2, 2)
+GEMM_TILES(gemm_q8_64x64, char, float, 4, 2, 2, 4)
+GEMM_TILES(gemm_q4_32x8, uchar4, half, 1, 1, 4, 1)
+GEMM_TILES(gemm_q4_32x32, uchar4, half, 2, 2, 2, 2)
+GEMM_TILES(gemm_q4_64x64, uchar4, half, 4, 2, 2, 4)
+
 // The smallest possible dispatch, for measuring a round trip.
 kernel void touch(device float* y [[buffer(0)]], uint i [[thread_position_in_grid]]) {
   if (i == 0) y[0] += 1.0f;
@@ -919,6 +1039,21 @@ static const NSUInteger kDecodeGroupRows = 16;  // DECODE_GROUP_ROWS in the shad
 static const int64_t kDefaultDecodeRows = 2;
 static int64_t gDecodeRows = kDefaultDecodeRows;
 
+// The shapes of gemm_tiles, by the chunks they serve: rows and tokens per
+// threadgroup and its threads. The small one keeps a few tokens spread over
+// all of the GPU's cores; the larger ones decode each weight for more
+// tokens. Two tokens stay with gemm_q8 and gemm_q4, which take less time.
+enum { kGemmTileShapes = 3 };
+typedef struct {
+  NSUInteger rows, tokens, threads;
+  int64_t minTokens;
+} GemmTiles;
+static const GemmTiles kGemmTiles[kGemmTileShapes] = {
+    {32, 8, 128, 3}, {32, 32, 128, 17}, {64, 64, 256, 65}};
+// Nil where the GPU has no SIMD-group matrices (before the A14 and M1).
+static id<MTLComputePipelineState> gGemmQ8Tiles[kGemmTileShapes], gGemmQ4Tiles[kGemmTileShapes];
+static int gGemmTilesOn = 1;  // lab_gpu_set_gemm_tiles
+
 // Buffers stay alive in gStrong until lab_gpu_release; gTable mirrors it
 // without reference counting, so a lookup on the encoding path is a load.
 // Released handles go to gFree and are handed out again.
@@ -942,6 +1077,16 @@ static id<MTLComputePipelineState> pipeline(id<MTLLibrary> library, NSString* na
                                              error:&error];
   if (state == nil) NSLog(@"lab_metal: %@: %@", name, error);
   return state;
+}
+
+// gemm_tiles in one shape, or nil where the GPU cannot run that many threads
+// of it per threadgroup.
+static id<MTLComputePipelineState> tiles_pipeline(id<MTLLibrary> library, const char* format,
+                                                  const GemmTiles* shape) {
+  id<MTLComputePipelineState> state =
+      pipeline(library, [NSString stringWithFormat:@"gemm_%s_%dx%d", format, (int)shape->rows,
+                                                   (int)shape->tokens]);
+  return state.maxTotalThreadsPerThreadgroup >= shape->threads ? state : nil;
 }
 
 // Returns 1 on success, 0 if there is no Metal device or the shader fails
@@ -969,6 +1114,12 @@ int64_t lab_gpu_init(void) {
     gGemvQ8Rows[1] = gDecodePipelines[1] = pipeline(library, @"gemv_q8_r4");
     gGemvQ4Rows[0] = gDecodePipelines[2] = pipeline(library, @"gemv_q4_r2");
     gGemvQ4Rows[1] = gDecodePipelines[3] = pipeline(library, @"gemv_q4_r4");
+    if ([gDevice supportsFamily:MTLGPUFamilyApple7]) {
+      for (int i = 0; i < kGemmTileShapes; i++) {
+        gGemmQ8Tiles[i] = tiles_pipeline(library, "q8", &kGemmTiles[i]);
+        gGemmQ4Tiles[i] = tiles_pipeline(library, "q4", &kGemmTiles[i]);
+      }
+    }
     gTouch = pipeline(library, @"touch");
     gRmsNorm = pipeline(library, @"rms_norm");
     gHeadNormRope = pipeline(library, @"head_norm_rope");
@@ -1106,6 +1257,14 @@ void lab_gpu_set_decode_rows(int64_t rows) {
   if (rows < 0) gDecodeRows = kDefaultDecodeRows;
   if (rows == 0 || rows == 1) gDecodeRows = 1;
   if (rows == 2 || rows == 4) gDecodeRows = rows;
+}
+// Whether chunks of tokens go through gemm_tiles (the default), or through
+// gemm_q8 and gemm_q4, the reference that equals the one-token kernels, and
+// the lab, bit for bit. A negative value changes nothing. Returns whether the
+// tiles are in use now: never on a GPU without SIMD-group matrices.
+int64_t lab_gpu_set_gemm_tiles(int64_t on) {
+  if (on >= 0) gGemmTilesOn = on != 0;
+  return gGemmTilesOn && gGemmQ8Tiles[0] && gGemmQ4Tiles[0] ? 1 : 0;
 }
 int64_t lab_gpu_set_q8_group(int64_t invocations) { (void)invocations; return 0; }
 int64_t lab_gpu_set_q8_vector(int64_t on) { (void)on; return 0; }
@@ -1326,9 +1485,11 @@ typedef struct {
 } GemmParams;
 
 // One token (`byRows` holds the GEMVs for 2 and 4 rows per SIMD group, which
-// take the same arguments as `gemv`) or a chunk of them.
+// take the same arguments as `gemv`) or a chunk of them (`tiles` holds
+// gemm_tiles in the shapes of kGemmTiles, with `gemm`'s arguments).
 static void encode_matmul(id<MTLComputePipelineState> gemv, id<MTLComputePipelineState> gemm,
                           __unsafe_unretained id<MTLComputePipelineState> const* byRows,
+                          __strong id<MTLComputePipelineState> const* tiles,
                           int gemvKind, int64_t w, int64_t qsOffset, int64_t scalesOffset, int64_t x,
                           int64_t xOffset, int64_t y, int64_t yOffset, int64_t rows, int64_t cols,
                           int64_t n) {
@@ -1355,34 +1516,46 @@ static void encode_matmul(id<MTLComputePipelineState> gemv, id<MTLComputePipelin
     return;
   }
   const GemmParams p = {(uint32_t)rows, (uint32_t)cols, (uint32_t)n};
+  NSUInteger rowsPerGroup = kRowsPerGroup * kGemmRows, tokensPerGroup = kGemmTokens,
+             threads = 32 * kRowsPerGroup;
+  if (gGemmTilesOn) {
+    // The largest shape for this many tokens that the GPU has.
+    for (int i = 0; i < kGemmTileShapes && n >= kGemmTiles[i].minTokens; i++) {
+      if (tiles[i] == nil) continue;
+      gemm = tiles[i];
+      rowsPerGroup = kGemmTiles[i].rows;
+      tokensPerGroup = kGemmTiles[i].tokens;
+      threads = kGemmTiles[i].threads;
+    }
+  }
   [gEnc setComputePipelineState:gemm];
   [gEnc setBuffer:gTable[w] offset:(NSUInteger)qsOffset atIndex:0];
   [gEnc setBuffer:gTable[w] offset:(NSUInteger)scalesOffset atIndex:1];
   [gEnc setBuffer:gTable[x] offset:(NSUInteger)xOffset atIndex:2];
   [gEnc setBuffer:gTable[y] offset:(NSUInteger)yOffset atIndex:3];
   [gEnc setBytes:&p length:sizeof p atIndex:4];
-  const NSUInteger rowsPerGroup = kRowsPerGroup * kGemmRows;
   [gEnc dispatchThreadgroups:MTLSizeMake(((NSUInteger)rows + rowsPerGroup - 1) / rowsPerGroup,
-                                         ((NSUInteger)n + kGemmTokens - 1) / kGemmTokens, 1)
-       threadsPerThreadgroup:MTLSizeMake(32 * kRowsPerGroup, 1, 1)];
+                                         ((NSUInteger)n + tokensPerGroup - 1) / tokensPerGroup, 1)
+       threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
   profiled(gemvKind + 1);
 }
 
 // Y = X W^T for n tokens, X [n, cols] and Y [n, rows], with W in Q8 inside
-// buffer w at the given byte offsets: gemv_q8 for one token, else gemm_q8.
+// buffer w at the given byte offsets: gemv_q8 for one token, else
+// gemm_tiles (or gemm_q8, see lab_gpu_set_gemm_tiles).
 void lab_gpu_enc_matmul_q8(int64_t w, int64_t qsOffset, int64_t scalesOffset, int64_t x,
                              int64_t xOffset, int64_t y, int64_t yOffset, int64_t rows,
                              int64_t cols, int64_t n) {
-  encode_matmul(gGemvQ8, gGemmQ8, gGemvQ8Rows, kKindGemvQ8, w, qsOffset, scalesOffset, x, xOffset, y, yOffset, rows, cols,
-                n);
+  encode_matmul(gGemvQ8, gGemmQ8, gGemvQ8Rows, gGemmQ8Tiles, kKindGemvQ8, w, qsOffset,
+                scalesOffset, x, xOffset, y, yOffset, rows, cols, n);
 }
 
 // The same for Q4 weights.
 void lab_gpu_enc_matmul_q4(int64_t w, int64_t qsOffset, int64_t scalesOffset, int64_t x,
                              int64_t xOffset, int64_t y, int64_t yOffset, int64_t rows,
                              int64_t cols, int64_t n) {
-  encode_matmul(gGemvQ4, gGemmQ4, gGemvQ4Rows, kKindGemvQ4, w, qsOffset, scalesOffset, x, xOffset, y, yOffset, rows, cols,
-                n);
+  encode_matmul(gGemvQ4, gGemmQ4, gGemvQ4Rows, gGemmQ4Tiles, kKindGemvQ4, w, qsOffset,
+                scalesOffset, x, xOffset, y, yOffset, rows, cols, n);
 }
 
 typedef struct {
