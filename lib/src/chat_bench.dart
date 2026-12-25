@@ -9,14 +9,17 @@
 /// (as a later app start would), each conversation started from that
 /// checkpoint, and a tool round trip continued in place. Reusing state,
 /// from memory or from the file, must not change a bit of the logits, and
-/// that is checked against computing from scratch.
+/// that is checked against computing from scratch, on kernels whose results
+/// do not depend on how the tokens were split into passes.
 library;
 
 import 'dart:io';
 import 'dart:typed_data';
 
 import 'chat_session.dart';
+import 'gpu.dart';
 import 'model.dart';
+import 'native.dart';
 import 'tokenizer.dart';
 import 'tool_calls.dart';
 
@@ -80,17 +83,18 @@ Future<Map<String, Object?>> chatBench(
 
   // Reuse must give the logits of a from-scratch run, bit for bit: a
   // conversation started from the warmed-up block, and a tool result
-  // continued in place.
+  // continued in place. A reply's tokens came one at a time, where a
+  // from-scratch run takes them in chunks, so the check holds the kernels to
+  // those that compute both alike.
+  final restoreKernels = _useReferenceKernels(model);
   session.keepPromptLogits = true;
   await model.reset();
   await session.warmUp();
   session.clear();
-  final first = await session.send(user(0));
+  const toolResult = {'role': 'tool', 'content': _toolResult};
+  await session.send(user(0));
   final reusedLogits = session.promptLogits!;
-  final afterTool = await session.send({
-    'role': 'tool',
-    'content': _toolResult,
-  });
+  await session.send(toolResult);
   final continuedLogits = session.promptLogits!;
   session.keepPromptLogits = false;
   final roundTrip = session.messages.sublist(0, 3);
@@ -127,6 +131,8 @@ Future<Map<String, Object?>> chatBench(
     '${loaded ? '' : ' (NOT LOADED)'}',
   );
 
+  restoreKernels();
+
   // Cold: nothing to reuse.
   await model.reset();
   session.clear();
@@ -160,6 +166,9 @@ Future<Map<String, Object?>> chatBench(
       'passed': ok,
     });
   }
+  session.clear();
+  final first = await session.send(user(0));
+  final afterTool = await session.send(toolResult);
   final ttfts = [for (final r in runs) r['ttft_s'] as double]..sort();
   log(
     'Warm requests: ${cases.length} conversations, first token after '
@@ -190,6 +199,22 @@ Future<Map<String, Object?>> chatBench(
       'ttft_s': afterTool.prefillSeconds,
       'reply': afterTool.text,
     },
+  };
+}
+
+/// Selects kernels that compute a token the same alone and in a chunk: not
+/// Metal's matrices for chunks, nor attention split by blocks of keys for
+/// short passes. Returns what puts the earlier selection back.
+void Function() _useReferenceKernels(TextModel model) {
+  final matrixChunks = model.gpu != null && GpuForward.matrixChunks;
+  final gpuSplit = GpuForward.attentionSplitFrom;
+  final cpuSplit = nativeAttentionSplitFrom;
+  if (matrixChunks) GpuForward.setMatrixChunks(false);
+  GpuForward.attentionSplitFrom = nativeAttentionSplitFrom = 0;
+  return () {
+    if (matrixChunks) GpuForward.setMatrixChunks(true);
+    GpuForward.attentionSplitFrom = gpuSplit;
+    nativeAttentionSplitFrom = cpuSplit;
   };
 }
 
