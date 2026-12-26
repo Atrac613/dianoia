@@ -1,4 +1,4 @@
-## Unreleased
+## 0.7.0
 
 - Metal reads prompts 3.5 to 3.7 times as fast on an M2 Max and 2.7 times
   on an iPhone 15 Pro Max. Chunks of three or more tokens are multiplied by
@@ -16,6 +16,27 @@
   `GpuForward.setMatrixChunks(false)` (`--reference-gemm` on the command
   line) selects the old kernels, which `tool/lab_parity.sh` holds to the
   lab byte for byte.
+- Qwen3 holds 4,096 tokens by default (2,048 before; still 2,048 on
+  Vulkan, and for LFM3): `contextLength` of `LocalModel.load` is now
+  nullable, and null means the model family's default. A sampled reply
+  with `enableThinking` runs to the end of the context unless
+  `maxNewTokens` caps it (512 before); greedy thinking still stops at 512.
+- Qwen3's KV cache is stored in half precision on the CPU and Metal, which
+  halves it to 115 KB a token (470 MB at 4,096 tokens, what 2,048 took).
+  3,000 tokens into a conversation, an iPhone 15 Pro Max's GPU decodes
+  Qwen3-0.6B at 32.5 ms a token instead of 41.4. Half against float32
+  moves the next-token distribution by a KL divergence of about 1e-6. A
+  state saved with one format does not load into the other, so Qwen3
+  states saved by 0.6.0 start over. LFM3 and Vulkan keep float32.
+- Decoding slows less deep into a conversation: past 512 keys, attention is
+  split by blocks of keys, on the CPU everywhere and on the GPU on macOS.
+  At 4,000 tokens on an M2 Max's GPU, Qwen3-0.6B takes 7.8 ms a token (15.2
+  before) and 1.7B 12.2 (19.5 before); at 3,000 on an iPhone 15 Pro Max's
+  CPU, 0.6B takes 108 ms (187 before), and less again with the half cache.
+  An iPhone's GPU gains nothing from the split and keeps whole attention.
+- GPU attention no longer caps the context at about 8,160 tokens on Apple
+  GPUs and 4,096 on Vulkan: past what threadgroup memory holds, it walks
+  the keys in tiles. Not yet run on a Vulkan device.
 - Lab: `chatbench` checks state reuse on kernels that do not depend on how
   tokens are split into passes. On macOS the check had failed since
   attention is split by blocks of keys.
@@ -67,7 +88,8 @@
   round in fresh sessions of N steps each, carrying only the total, and
   `--restarts=N` starts a verified round over from the prompt. Whole,
   Qwen3-1.7B got none of four 1,000-step rounds right; in 200-step
-  segments it got three, and one of two 2,000-step rounds.
+  segments it got three, and one of two 2,000-step rounds. Shorter
+  segments lose fewer rounds inside a segment and more at its end.
 
 ## 0.6.0
 
