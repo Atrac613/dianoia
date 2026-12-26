@@ -199,6 +199,8 @@ kernels through `hook/build.dart` into one code asset,
 
 `ModelStore` downloads pinned files, verifies their byte lengths and SHA-256,
 resumes partial downloads and prepares a runtime bundle in a background isolate.
+The installed bundles are hashed again in full whenever they are loaded, in C with
+the CPU's SHA-256 instructions where it has them (about 1 s for 1.4 GB on an M2 Max).
 Show the model name, download size and license before the user starts setup.
 `spec.fromMirror(url)` changes the host/path while preserving the source pins.
 

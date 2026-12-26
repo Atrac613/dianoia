@@ -34,7 +34,11 @@ void main(List<String> args) async {
         name: 'dianoia_kernels',
         assetName: 'kernels',
         language: Language.objectiveC,
-        sources: ['src/c/lab_native.c', 'src/metal/lab_metal.m'],
+        sources: [
+          'src/c/lab_native.c',
+          'src/c/lab_sha256.c',
+          'src/metal/lab_metal.m',
+        ],
         frameworks: ['Foundation', 'Metal', 'Accelerate'],
         flags: [
           '-fobjc-arc',
@@ -47,13 +51,19 @@ void main(List<String> args) async {
       (OS.android, Architecture.arm64) => CBuilder.library(
         name: 'dianoia_kernels',
         assetName: 'kernels',
-        sources: ['src/c/lab_native.c', 'src/vulkan/lab_vulkan.c'],
+        sources: [
+          'src/c/lab_native.c',
+          'src/c/lab_sha256.c',
+          'src/vulkan/lab_vulkan.c',
+        ],
         includes: ['src/vulkan/spirv'],
         // The NDK's CMake toolchain links libm by default; this builder does
         // not, and expf would stay unresolved.
         libraries: ['vulkan', 'log', 'm'],
         flags: [
-          '-march=armv8.2-a+dotprod',
+          // The SHA-256 instructions are used only after asking the CPU
+          // for them (lab_sha256.c).
+          '-march=armv8.2-a+dotprod+sha2',
           ..._floatFlags,
           // OpenMP gives the C kernels their thread pool (dispatch_apply on
           // Apple), linked statically so nothing else ships.
@@ -64,7 +74,11 @@ void main(List<String> args) async {
       (OS.windows, Architecture.x64) => CBuilder.library(
         name: 'dianoia_kernels',
         assetName: 'kernels',
-        sources: ['src/c/lab_native.c', 'src/vulkan/lab_vulkan.c'],
+        sources: [
+          'src/c/lab_native.c',
+          'src/c/lab_sha256.c',
+          'src/vulkan/lab_vulkan.c',
+        ],
         includes: ['src/vulkan/spirv', 'src/vulkan/include'],
         flags: [
           '/arch:AVX2',
