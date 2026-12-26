@@ -1,14 +1,14 @@
-## Unreleased
+## 0.7.1
 
 - Checking an installed model before it loads is about ten times as fast on
-  arm64: SHA-256 now runs in C with the CPU's own instructions
+  an M2 Max: SHA-256 now runs in C with the arm64 CPU's own instructions
   (`src/c/lab_sha256.c`) instead of in Dart. The 1.4 GB of LFM3-Omni Q4 take
-  1.0 s on an M2 Max (9.8 s before). `validateOmniBundle`,
-  `validateAudioBundle`, `validateVlBundle` and downloads use it and still
-  read every byte. CPUs without the instructions, and Windows, get plain C,
-  about twice as fast as Dart; platforms without native kernels keep
+  1.0 s instead of 9.8 s. `validateOmniBundle`, `validateAudioBundle`,
+  `validateVlBundle` and downloads use it and still read every byte. arm64
+  CPUs without the instructions, and Windows, get plain C, twice as fast as
+  Dart on the same Mac; platforms without native kernels keep
   package:crypto. The `check` callback of the bundle checks is called before
-  each megabyte.
+  each megabyte instead of each 64 KB.
 
 ## 0.7.0
 
