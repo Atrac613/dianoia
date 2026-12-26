@@ -4,14 +4,13 @@ library;
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:crypto/crypto.dart';
-
 import 'audio_gguf.dart';
 import 'audio_generation.dart';
 import 'config.dart';
 import 'download.dart';
 import 'gguf.dart';
 import 'native.dart';
+import 'sha256.dart';
 
 Map<String, Object> audioBundleSource(List<RemoteFile> files) => {
   'version': 1,
@@ -95,10 +94,7 @@ Future<void> buildAudioGgufBundle(
     final entries = <String, Object>{};
     for (final name in _payloads(audio)) {
       final f = File('${root.path}/$name');
-      entries[name] = {
-        'size': f.lengthSync(),
-        'sha256': (await sha256.bind(f.openRead()).first).toString(),
-      };
+      entries[name] = {'size': f.lengthSync(), 'sha256': await sha256OfFile(f)};
     }
     File('$output/audio_bundle.json').writeAsStringSync(
       jsonEncode({
@@ -174,11 +170,8 @@ Future<void> validateAudioBundle(
 }) async {
   final files = _manifest(directory, sources, audio);
   for (final name in files.keys.cast<String>()) {
-    final chunks = File('$directory/$name').openRead().map((chunk) {
-      check?.call();
-      return chunk;
-    });
-    if ((await sha256.bind(chunks).first).toString() != files[name]['sha256']) {
+    final hash = await sha256OfFile(File('$directory/$name'), check: check);
+    if (hash != files[name]['sha256']) {
       throw FormatException('Audio bundle hash differs: $name');
     }
   }

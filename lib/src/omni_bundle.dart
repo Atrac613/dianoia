@@ -8,14 +8,13 @@ library;
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:crypto/crypto.dart';
-
 import 'audio_generation.dart';
 import 'audio_gguf.dart';
 import 'download.dart';
 import 'gguf.dart';
 import 'native.dart';
 import 'omni_gguf.dart';
+import 'sha256.dart';
 import 'tokenizer.dart';
 import 'vision_gguf.dart';
 
@@ -42,9 +41,6 @@ Map<String, Object> _source(List<RemoteFile> files) => {
     for (final f in files) f.name: {'size': f.size, 'sha256': f.sha256},
   },
 };
-
-Future<String> _hash(File file) async =>
-    (await sha256.bind(file.openRead()).first).toString();
 
 /// Builds an Omni bundle from verified [downloads] into unpublished
 /// staging storage [output]; the caller publishes it atomically. Every
@@ -124,7 +120,7 @@ Future<void> buildOmniGgufBundle(
           for (final name in _payloads(mmproj))
             name: {
               'size': File('$output/$name').lengthSync(),
-              'sha256': await _hash(File('$output/$name')),
+              'sha256': await sha256OfFile(File('$output/$name')),
             },
         },
       }),
@@ -195,11 +191,8 @@ Future<void> validateOmniBundle(
 }) async {
   final files = _manifest(directory, sources, mmproj);
   for (final name in files.keys.cast<String>()) {
-    final chunks = File('$directory/$name').openRead().map((chunk) {
-      check?.call();
-      return chunk;
-    });
-    if ((await sha256.bind(chunks).first).toString() != files[name]['sha256']) {
+    final hash = await sha256OfFile(File('$directory/$name'), check: check);
+    if (hash != files[name]['sha256']) {
       throw FormatException('Omni bundle hash differs: $name');
     }
   }

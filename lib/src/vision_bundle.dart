@@ -4,13 +4,12 @@ library;
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:crypto/crypto.dart';
-
 import 'config.dart';
 import 'native.dart';
 import 'q8_cache.dart';
 import 'quant.dart';
 import 'safetensors.dart';
+import 'sha256.dart';
 import 'vision_backbone.dart';
 import 'vision_config.dart';
 import 'vision_encoder.dart';
@@ -30,9 +29,6 @@ List<String> _files(String weights) => [
   'language/lfm3-$weights.cache',
   'language/vl_backbone.json',
 ];
-
-Future<String> _digest(File file) async =>
-    (await sha256.bind(file.openRead()).first).toString();
 
 /// Packages a VL checkpoint and an existing Q8/Q4 language cache into [outDir].
 /// No matrix is requantized. Vision tensors, small language tensors and BF16
@@ -168,7 +164,7 @@ Future<void> packVlBundle(
           final file = File('$root/$name');
           files[name] = {
             'bytes': file.lengthSync(),
-            'sha256': await _digest(file),
+            'sha256': await sha256OfFile(file),
           };
         }
         File('$root/$_manifest').writeAsStringSync(
@@ -265,7 +261,7 @@ Future<void> validateVlBundle(String directory) async {
     final file = File('$directory/${entry.key}');
     if (!file.existsSync() ||
         file.lengthSync() != entry.value.bytes ||
-        await _digest(file) != entry.value.sha256) {
+        await sha256OfFile(file) != entry.value.sha256) {
       throw FormatException(
         'VL bundle file failed integrity check: ${entry.key}',
       );

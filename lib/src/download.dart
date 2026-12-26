@@ -5,7 +5,7 @@ library;
 import 'dart:async';
 import 'dart:io';
 
-import 'package:crypto/crypto.dart';
+import 'sha256.dart';
 
 /// A file to download: where it is published, and the size and SHA-256 it
 /// must have.
@@ -58,11 +58,9 @@ Future<void> downloadFile(
   if (existing.existsSync()) {
     var matches = existing.lengthSync() == file.size;
     if (matches) {
-      final digest = _Digest();
-      final hash = sha256.startChunkedConversion(digest);
+      final hash = Sha256Hasher();
       if (!await _feed(existing, hash, cancelled)) return;
-      hash.close();
-      matches = digest.value.toString() == file.sha256;
+      matches = hash.close() == file.sha256;
     }
     if (cancelled?.call() ?? false) return;
     if (matches) {
@@ -80,8 +78,7 @@ Future<void> downloadFile(
   final response = have == file.size
       ? null
       : await _get(client, Uri.parse(file.url), from: have);
-  final digest = _Digest();
-  final hash = sha256.startChunkedConversion(digest);
+  final hash = Sha256Hasher();
   switch (response?.statusCode) {
     case null || HttpStatus.partialContent:
       // Resuming: the hash first covers what is already on disk.
@@ -123,11 +120,11 @@ Future<void> downloadFile(
     }
     if (cancelled?.call() ?? false) return;
   }
-  hash.close();
-  if (got != file.size || digest.value.toString() != file.sha256) {
+  final digest = hash.close();
+  if (got != file.size || digest != file.sha256) {
     part.deleteSync();
     throw ModelDownloadException(
-      '${file.name} arrived as $got bytes with SHA-256 ${digest.value}, '
+      '${file.name} arrived as $got bytes with SHA-256 $digest, '
       'expected ${file.size} bytes with ${file.sha256}',
     );
   }
@@ -170,7 +167,7 @@ bool _startsAt(HttpClientResponse response, int from) =>
 /// once [cancelled] holds.
 Future<bool> _feed(
   File file,
-  Sink<List<int>> hash,
+  Sha256Hasher hash,
   bool Function()? cancelled,
 ) async {
   await for (final chunk in file.openRead()) {
@@ -178,14 +175,4 @@ Future<bool> _feed(
     hash.add(chunk);
   }
   return true;
-}
-
-final class _Digest implements Sink<Digest> {
-  late Digest value;
-
-  @override
-  void add(Digest data) => value = data;
-
-  @override
-  void close() {}
 }

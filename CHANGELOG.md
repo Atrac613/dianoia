@@ -1,3 +1,15 @@
+## Unreleased
+
+- Checking an installed model before it loads is about ten times as fast on
+  arm64: SHA-256 now runs in C with the CPU's own instructions
+  (`src/c/lab_sha256.c`) instead of in Dart. The 1.4 GB of LFM3-Omni Q4 take
+  1.0 s on an M2 Max (9.8 s before). `validateOmniBundle`,
+  `validateAudioBundle`, `validateVlBundle` and downloads use it and still
+  read every byte. CPUs without the instructions, and Windows, get plain C,
+  about twice as fast as Dart; platforms without native kernels keep
+  package:crypto. The `check` callback of the bundle checks is called before
+  each megabyte.
+
 ## 0.7.0
 
 - Metal reads prompts 3.5 to 3.7 times as fast on an M2 Max and 2.7 times
