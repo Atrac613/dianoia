@@ -7,13 +7,21 @@ each conversation. `ChatTurn` is the same result type used by text chat.
 
 The language backbone can run on CPU, Metal or Vulkan where the existing engine
 supports it. `LocalVisionModel` quantizes the vision encoder's linear
-weights to Q8 at load and runs their products on the GPU with a GPU
+weights to Q8 on the first image and runs their products on the GPU with a GPU
 language model, otherwise in the native CPU kernels; attention, norms and
 the projector's activations stay on the CPU. Public-API OCR and follow-up tests have run on macOS
 CPU and Metal. Initial physical iPhone timing/memory results are recorded in
 the [device report](lfm3_vl_iphone_validation_2026-11-01.md); Android/Vulkan vision
 conversations remain unvalidated. Run loading and inference in a single worker isolate: each vision
 layer performs synchronous CPU work, yielding between layers for cancellation.
+
+Loading checks the vision tensor metadata and keeps the weights file open.
+Keep the files unchanged until the model closes. Text-only turns skip encoder
+initialization. The first image pays for synchronous weight reads, quantization
+and any GPU upload. All sessions on the model then share that encoder.
+If initialization fails, the turn leaves history unchanged and the next
+image retries initialization. Closing before the first image releases the
+file without building the encoder.
 
 ## Prepare local files
 

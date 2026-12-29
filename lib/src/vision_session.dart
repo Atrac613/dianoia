@@ -8,8 +8,10 @@ import 'chat_session.dart';
 import 'image_decode.dart';
 import 'model.dart';
 import 'model_use.dart';
+import 'safetensors.dart';
 import 'tokenizer.dart';
 import 'tool_calls.dart';
+import 'vision_config.dart';
 import 'vision_encoder.dart';
 import 'vision_image.dart';
 import 'vision_prompt.dart';
@@ -90,11 +92,38 @@ final class VisionRequestCancelled implements Exception {
 /// Shared implementation state for one loaded visual model. Not exported by
 /// dianoia.dart; applications create sessions through LocalVisionModel.chat.
 final class VisionChatRuntime {
-  VisionChatRuntime(this.model, this.tokenizer, this.processor, this.encoder);
+  VisionChatRuntime(
+    this.model,
+    this.tokenizer,
+    this.processor,
+    this.config,
+    this._weights,
+  );
   final TextModel model;
   final BpeTokenizer tokenizer;
   final Lfm3ImageProcessor processor;
-  Lfm3VisionEncoder? encoder;
+  final Lfm3VlConfig config;
+  SafetensorsFile? _weights;
+  Lfm3VisionEncoder? _encoder;
+
+  // run() serializes requests across sessions. Keep the file for retries
+  // until both quantization and any GPU upload have succeeded.
+  Lfm3VisionEncoder get _imageEncoder => _encoder ??= _loadEncoder();
+
+  Lfm3VisionEncoder _loadEncoder() {
+    final weights = _weights!;
+    final encoder = Lfm3VisionEncoder.fromFile(config, weights, quantize: true);
+    try {
+      if (model.gpu != null) encoder.useGpu();
+      weights.close();
+      _weights = null;
+      return encoder;
+    } catch (_) {
+      encoder.close();
+      rethrow;
+    }
+  }
+
   Completer<void>? _active;
   Completer<bool>? _waiting;
   Object? _owner;
@@ -184,9 +213,14 @@ final class VisionChatRuntime {
     final active = _active;
     if (active != null) await active.future;
     // The encoder may hold native and GPU copies of its matrices.
-    encoder?.close();
-    encoder = null;
-    await model.close();
+    try {
+      _weights?.close();
+      _weights = null;
+      _encoder?.close();
+      _encoder = null;
+    } finally {
+      await model.close();
+    }
   }
 }
 
@@ -286,7 +320,6 @@ final class VisionChatSession {
     _busy = true;
     try {
       return await _runtime.run(this, () async {
-        final encoder = _runtime.encoder!;
         final attachments = [
           for (final image in ownedImages)
             _Attachment(image, _imageTokens(image)),
@@ -300,7 +333,7 @@ final class VisionChatSession {
             for (final entry in entries) entry.message,
           ],
           tokenizer: _runtime.tokenizer,
-          config: encoder.config,
+          config: _runtime.config,
           tools: tools,
           imageTokenCounts: [for (final image in allImages) image.tokens],
           enableThinking: false,
@@ -311,7 +344,7 @@ final class VisionChatSession {
         final clock = Stopwatch()..start();
         final freshImages = allImages.where((a) => a.features == null).length;
         var encodedImages = 0;
-        final stages = encoder.config.vision.numLayers + 2;
+        final stages = _runtime.config.vision.numLayers + 2;
         for (final attachment in allImages) {
           if (attachment.features != null) continue;
           onProgress?.call(
@@ -329,7 +362,7 @@ final class VisionChatSession {
             height: image.height,
             width: image.width,
           );
-          attachment.features = await encoder.encodeAsync(
+          attachment.features = await _runtime._imageEncoder.encodeAsync(
             input,
             checkCancelled: _runtime.checkCancelled,
             onProgress: (completed, _) => onProgress?.call(

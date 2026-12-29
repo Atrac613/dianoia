@@ -46,6 +46,58 @@ void main() {
     tearDown(() => model.close());
 
     test(
+      'defers vision reads, retries failure and shares the encoder',
+      () async {
+        final file = File('${root.path}/model/model.safetensors');
+        final original = file.readAsBytesSync();
+        final session = model.chat(maxNewTokens: 2);
+        try {
+          // Fault injection after the header has been checked at load.
+          file.writeAsBytesSync([]);
+          await session.send('Hello.');
+          final history = session.messages;
+          await expectLater(
+            session.send('Describe.', images: [_image()]),
+            throwsA(isA<FileSystemException>()),
+          );
+          expect(session.messages, history);
+          file.writeAsBytesSync(original);
+          await session.send('Describe.', images: [_image()]);
+          file.writeAsBytesSync([]);
+          final other = model.chat(maxNewTokens: 2);
+          final turn = await other.send('Describe.', images: [_image(50)]);
+          expect(turn.generatedTokens, 2);
+        } finally {
+          file.writeAsBytesSync(original);
+        }
+      },
+    );
+
+    test('cancelling before encoding skips the first vision read', () async {
+      final file = File('${root.path}/model/model.safetensors');
+      final original = file.readAsBytesSync();
+      final session = model.chat(maxNewTokens: 2);
+      try {
+        file.writeAsBytesSync([]);
+        await expectLater(
+          session.send(
+            'Describe.',
+            images: [_image()],
+            onProgress: (progress) {
+              if (progress.phase == VisionPhase.encodingImage) session.cancel();
+            },
+          ),
+          throwsA(isA<VisionRequestCancelled>()),
+        );
+        expect(session.messages, isEmpty);
+        await model.close();
+        expect(model.isClosed, isTrue);
+      } finally {
+        file.writeAsBytesSync(original);
+      }
+    });
+
+    test(
       'streams a visual turn, follows up, clears and protects history',
       () async {
         expect(model.backend, InferenceBackend.cpu);

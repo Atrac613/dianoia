@@ -14,7 +14,6 @@ import 'tokenizer.dart';
 import 'vision_backbone.dart';
 import 'vision_bundle.dart';
 import 'vision_config.dart';
-import 'vision_encoder.dart';
 import 'vision_image.dart';
 import 'vision_prompt.dart';
 import 'vision_session.dart';
@@ -210,7 +209,7 @@ extension LocalVisionModelControlVector on LocalVisionModel {
       _steer(_runtime.model, vector);
 }
 
-/// An experimental visual model using the CPU reference vision encoder and
+/// An experimental visual model using a quantized vision encoder and
 /// a quantized CPU/Metal/Vulkan language backbone. Load and run it in an
 /// inference isolate: each vision layer performs synchronous CPU work.
 /// Prepare the checkpoint and quantized backbone with the import/vision-run
@@ -219,7 +218,7 @@ final class LocalVisionModel {
   LocalVisionModel._(this._runtime, this.backend);
   final VisionChatRuntime _runtime;
 
-  /// Where the language backbone runs. Image encoding currently uses the CPU.
+  /// Where the language backbone and vision encoder's linear layers run.
   final InferenceBackend backend;
   static bool get isSupported => LocalModel.isSupported;
   int get contextLength => _runtime.model.maxSeq;
@@ -276,17 +275,9 @@ final class LocalVisionModel {
       contextLength: contextLength,
     );
     try {
-      // Q8 linears run in the native kernels, or on the GPU with the
-      // language model, instead of in Dart.
-      final encoder = Lfm3VisionEncoder.load(modelDir, quantize: true);
-      try {
-        if (language.gpu != null) encoder.useGpu();
-      } catch (_) {
-        encoder.close();
-        rethrow;
-      }
+      final vision = openVisionWeights(modelDir, config);
       return LocalVisionModel._(
-        VisionChatRuntime(language, tokenizer, processor, encoder),
+        VisionChatRuntime(language, tokenizer, processor, config, vision),
         language.gpu == null ? InferenceBackend.cpu : InferenceBackend.gpu,
       );
     } catch (_) {
@@ -298,6 +289,9 @@ final class LocalVisionModel {
   /// Loads a portable bundle produced by `dianoia pack-vl`. Verifies every
   /// recorded file's size and SHA-256 before opening native model resources.
   /// The original checkpoint and full imported backbone are not needed.
+  /// As with [load], keep the files unchanged until [close]. The first image
+  /// reads and quantizes the vision weights, so that turn can fail on I/O or
+  /// allocation even after a successful load.
   static Future<LocalVisionModel> loadBundle(
     String directory, {
     InferenceBackend backend = InferenceBackend.auto,

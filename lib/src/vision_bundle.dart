@@ -81,13 +81,9 @@ Future<void> packVlBundle(
   }
   Directory? staging;
   try {
-    final vision = SafetensorsFile.open('$modelDir/model.safetensors');
+    final vision = openVisionWeights(modelDir, config);
     try {
       final visionShapes = lfm3VisionTensorShapes(config);
-      final sourceLength = File('$modelDir/model.safetensors').lengthSync();
-      for (final entry in visionShapes.entries) {
-        _checkTensor(vision, entry.key, entry.value, sourceLength);
-      }
       final language = SafetensorsFile.open('$backboneDir/model.safetensors');
       try {
         final matrices = <String, NativeMatrix>{};
@@ -322,6 +318,21 @@ Future<void> validateVlBundle(String directory) async {
   }
 }
 
+/// Keep the checked file open until the first image or model close.
+SafetensorsFile openVisionWeights(String directory, Lfm3VlConfig config) {
+  final weights = SafetensorsFile.open('$directory/model.safetensors');
+  try {
+    final length = weights.length;
+    for (final entry in lfm3VisionTensorShapes(config).entries) {
+      _checkTensor(weights, entry.key, entry.value, length);
+    }
+    return weights;
+  } catch (_) {
+    weights.close();
+    rethrow;
+  }
+}
+
 void _checkTensor(
   SafetensorsFile st,
   String name,
@@ -337,14 +348,14 @@ void _checkTensor(
           ? info.dtype != 'BF16'
           : !['BF16', 'F32'].contains(info.dtype))) {
     throw FormatException(
-      'cannot pack tensor $name with expected shape $shape',
+      'missing or incompatible tensor $name, expected shape $shape',
     );
   }
   final bytes = info.numel * (info.dtype == 'BF16' ? 2 : 4);
   if (info.begin < 0 ||
       info.end - info.begin != bytes ||
       st.dataStart + info.end > fileLength) {
-    throw FormatException('cannot pack tensor $name with invalid byte range');
+    throw FormatException('invalid byte range for tensor $name');
   }
 }
 

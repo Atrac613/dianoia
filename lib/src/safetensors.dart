@@ -22,6 +22,15 @@ final class SafetensorsFile {
 
   factory SafetensorsFile.open(String path) {
     final file = File(path).openSync();
+    try {
+      return SafetensorsFile._readHeader(file);
+    } catch (_) {
+      file.closeSync();
+      rethrow;
+    }
+  }
+
+  factory SafetensorsFile._readHeader(RandomAccessFile file) {
     final lengthBytes = Uint8List(8);
     _readFully(file, lengthBytes, 0);
     final headerLength = ByteData.sublistView(
@@ -52,6 +61,10 @@ final class SafetensorsFile {
 
   /// File offset of the data section; tensor offsets are relative to it.
   int get dataStart => _dataStart;
+
+  /// Byte length of the open file, including its header.
+  int get length => _file.lengthSync();
+
   final Map<String, TensorInfo> tensors;
   Uint8List _scratch = Uint8List(0);
 

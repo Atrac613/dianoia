@@ -36,6 +36,19 @@ final class Lfm3VisionEncoder {
   factory Lfm3VisionEncoder.load(String modelDir, {bool quantize = false}) {
     final c = Lfm3VlConfig.load(modelDir);
     final st = SafetensorsFile.open('$modelDir/model.safetensors');
+    try {
+      return Lfm3VisionEncoder.fromFile(c, st, quantize: quantize);
+    } finally {
+      st.close();
+    }
+  }
+
+  /// Reads from an already open checkpoint. The caller owns [st].
+  factory Lfm3VisionEncoder.fromFile(
+    Lfm3VlConfig c,
+    SafetensorsFile st, {
+    required bool quantize,
+  }) {
     final weights = <String, Float32List>{};
     final native = <String, NativeMatrix>{};
     try {
@@ -60,8 +73,6 @@ final class Lfm3VisionEncoder {
         m.free();
       }
       rethrow;
-    } finally {
-      st.close();
     }
   }
 
