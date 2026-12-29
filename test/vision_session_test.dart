@@ -514,6 +514,34 @@ void main() {
     );
 
     test(
+      'a different valid backbone tokenizer leaves visual prompts intact',
+      () async {
+        final file = File('${root.path}/backbone/tokenizer.json');
+        final original = file.readAsStringSync();
+        expect(original, contains('<|image|>'));
+        try {
+          file.writeAsStringSync(original.replaceAll('<|image|>', '<|other|>'));
+          final loaded = await LocalVisionModel.load(
+            '${root.path}/model',
+            backboneDir: '${root.path}/backbone',
+            backend: InferenceBackend.cpu,
+            contextLength: 512,
+          );
+          try {
+            final turn = await loaded
+                .chat(maxNewTokens: 1)
+                .send('Describe.', images: [_image()]);
+            expect(turn.generatedTokens, 1);
+          } finally {
+            await loaded.close();
+          }
+        } finally {
+          file.writeAsStringSync(original);
+        }
+      },
+    );
+
+    test(
       'invalid bundle tokenizer is rejected without retaining weight mappings',
       () async {
         await model.close();

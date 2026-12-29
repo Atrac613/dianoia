@@ -259,7 +259,7 @@ final class LocalVisionModel {
         config.vision.inChannels != 3) {
       throw const FormatException('processor and vision configuration differ');
     }
-    final tokenizer = BpeTokenizer.load(modelDir);
+    final tokenizer = BpeTokenizer.load(modelDir, validateCopyIn: backboneDir);
     // Verify special tokens using the same path as real visual prompts.
     prepareVisionPrompt(
       [],
@@ -267,25 +267,27 @@ final class LocalVisionModel {
       config: config,
       imageTokenCounts: const [],
     );
-    final language = await LocalModel.load(
+    final weights = bundleWeights(backboneDir);
+    ensureNativeKernels(threads);
+    final language = await openLanguageBundle(
       backboneDir,
+      weights: weights,
       backend: backend,
       contextLength: contextLength,
-      threads: threads,
     );
     try {
       // Q8 linears run in the native kernels, or on the GPU with the
       // language model, instead of in Dart.
       final encoder = Lfm3VisionEncoder.load(modelDir, quantize: true);
       try {
-        if (language.backend == InferenceBackend.gpu) encoder.useGpu();
+        if (language.gpu != null) encoder.useGpu();
       } catch (_) {
         encoder.close();
         rethrow;
       }
       return LocalVisionModel._(
-        VisionChatRuntime(language._model, tokenizer, processor, encoder),
-        language.backend,
+        VisionChatRuntime(language, tokenizer, processor, encoder),
+        language.gpu == null ? InferenceBackend.cpu : InferenceBackend.gpu,
       );
     } catch (_) {
       await language.close();

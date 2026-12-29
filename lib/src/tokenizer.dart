@@ -40,10 +40,20 @@ final class BpeTokenizer {
     this._ignoreMerges,
   );
 
-  factory BpeTokenizer.load(String modelDir) {
-    final json =
-        jsonDecode(File('$modelDir/tokenizer.json').readAsStringSync())
-            as Map<String, Object?>;
+  /// VL bundles normally copy the checkpoint tokenizer into the backbone.
+  /// Validate both files, but build the vocabulary only once when they match.
+  factory BpeTokenizer.load(String modelDir, {String? validateCopyIn}) {
+    final source = File('$modelDir/tokenizer.json').readAsStringSync();
+    final tokenizer = BpeTokenizer._parse(source);
+    if (validateCopyIn != null) {
+      final copy = File('$validateCopyIn/tokenizer.json').readAsStringSync();
+      if (copy != source) BpeTokenizer._parse(copy);
+    }
+    return tokenizer;
+  }
+
+  factory BpeTokenizer._parse(String source) {
+    final json = jsonDecode(source) as Map<String, Object?>;
     final model = json['model'] as Map<String, Object?>;
     if (model['type'] != 'BPE' || model['byte_fallback'] == true) {
       throw const FormatException('tokenizer.json: expected byte-level BPE');
