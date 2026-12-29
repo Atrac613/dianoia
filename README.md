@@ -12,7 +12,8 @@ checked) run for text, tools and thinking, from Qwen's official Q8_0 GGUFs
 Dart owns the tokenizer, chat template, graph and conversation state. Native
 code provides quantized CPU kernels and the Metal/Vulkan language backend.
 The vision encoder's linear layers run as quantized products: Q8 (quantized
-from the BF16 vision weights on the first image) for LFM3-VL, the mmproj's Q4 for
+on the first image and [cached in writable bundles](docs/vision_chat_api.md))
+for LFM3-VL, the mmproj's Q4 for
 LFM3-Omni. They run on the GPU when the language model does, otherwise in
 the native CPU kernels; the rest of the encoder runs on the CPU.
 

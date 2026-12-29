@@ -10,6 +10,7 @@ import 'matmul.dart';
 import 'native.dart';
 import 'ops.dart';
 import 'safetensors.dart';
+import 'vision_cache.dart';
 import 'vision_config.dart';
 import 'vision_image.dart';
 
@@ -48,16 +49,25 @@ final class Lfm3VisionEncoder {
     Lfm3VlConfig c,
     SafetensorsFile st, {
     required bool quantize,
+    VisionCache? cache,
   }) {
     final weights = <String, Float32List>{};
     final native = <String, NativeMatrix>{};
-    try {
-      for (final e in lfm3VisionTensorShapes(c).entries) {
-        final values = st.readF32(e.key, e.value);
+    final shapes = lfm3VisionTensorShapes(c);
+    final linears = {
+      for (final e in shapes.entries)
         if (quantize &&
             e.value.length == 2 &&
             e.value[1] % 32 == 0 &&
-            !e.key.endsWith('patchifier.weight')) {
+            !e.key.endsWith('patchifier.weight'))
+          e.key: e.value,
+    };
+    final mapping = cache?.read(linears, native);
+    try {
+      for (final e in shapes.entries) {
+        if (native.containsKey(e.key)) continue;
+        final values = st.readF32(e.key, e.value);
+        if (linears.containsKey(e.key)) {
           native[e.key] = NativeQ8Matrix.quantize(
             values,
             e.value[0],
@@ -67,11 +77,12 @@ final class Lfm3VisionEncoder {
           weights[e.key] = values;
         }
       }
-      return Lfm3VisionEncoder.fromWeights(c, weights, native: native);
+      final encoder = Lfm3VisionEncoder.fromWeights(c, weights, native: native);
+      if (mapping == null) cache?.write(native);
+      encoder._mapping = mapping;
+      return encoder;
     } catch (_) {
-      for (final m in native.values) {
-        m.free();
-      }
+      _release(native, mapping);
       rethrow;
     }
   }
@@ -105,6 +116,21 @@ final class Lfm3VisionEncoder {
     return Lfm3VisionEncoder._(config, Map.unmodifiable(weights), native);
   }
 
+  // All matrices share one mapping on a hit. On a miss each owns its buffer.
+  static void _release(
+    Map<String, NativeMatrix> matrices,
+    MappedFile? mapping,
+  ) {
+    if (mapping != null) {
+      mapping.release();
+    } else {
+      for (final matrix in matrices.values) {
+        matrix.free();
+      }
+    }
+  }
+
+  MappedFile? _mapping;
   final Map<String, NativeMatrix> _native;
   bool _closed = false;
 
@@ -145,9 +171,8 @@ final class Lfm3VisionEncoder {
     _closed = true;
     _gpu?.dispose();
     _gpu = null;
-    for (final m in _native.values) {
-      m.free();
-    }
+    _release(_native, _mapping);
+    _mapping = null;
     _native.clear();
   }
 

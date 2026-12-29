@@ -381,7 +381,10 @@ void main() {
         InstallStage.done,
       ]);
       expect(server.requests.length, count);
+      final cache = File('${store.bundlePath(spec)}/vision-q8.cache');
+      expect(cache.existsSync(), isTrue);
       await store.remove(spec);
+      expect(cache.existsSync(), isFalse);
       expect(store.isInstalled(spec), isFalse);
     },
   );

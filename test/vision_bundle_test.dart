@@ -116,6 +116,77 @@ void main() {
     );
 
     test(
+      'only image turns build the cache, and later models share its mapping',
+      () async {
+        final cache = File('$bundle/vision-q8.cache').absolute;
+        if (cache.existsSync()) cache.deleteSync();
+        Future<LocalVisionModel> open() => LocalVisionModel.loadBundle(
+          bundle,
+          backend: InferenceBackend.cpu,
+          contextLength: 512,
+        );
+        final first = await open();
+        addTearDown(first.close);
+        await first.chat(maxNewTokens: 2).send('Hello.');
+        expect(cache.existsSync(), isFalse);
+        final expected = await _answer(first);
+        await first.close();
+        expect(cache.lengthSync(), greaterThan(64));
+        final a = await open();
+        addTearDown(a.close);
+        expect(MappedFile.isMapped(cache.path), isFalse);
+        _same(expected, await _answer(a));
+        expect(MappedFile.isMapped(cache.path), isTrue);
+        final b = await open();
+        addTearDown(b.close);
+        _same(expected, await _answer(b));
+        await a.close();
+        expect(MappedFile.isMapped(cache.path), isTrue);
+        _same(expected, await _answer(b));
+        await b.close();
+        expect(MappedFile.isMapped(cache.path), isFalse);
+      },
+    );
+
+    test('repairs damaged caches and tolerates a blocked cache path', () async {
+      final cache = File('$bundle/vision-q8.cache').absolute;
+      Future<List<Float32List>> run() async {
+        final model = await LocalVisionModel.loadBundle(
+          bundle,
+          backend: InferenceBackend.cpu,
+          contextLength: 512,
+        );
+        try {
+          return await _answer(model);
+        } finally {
+          await model.close();
+        }
+      }
+
+      final expected = await run();
+      final good = cache.readAsBytesSync();
+      for (final bad in [
+        good.sublist(0, good.length - 1),
+        Uint8List.fromList(good)..[0] ^= 1,
+        Uint8List.fromList(good)..[good.length - 1] ^= 1,
+        [...good, 0],
+      ]) {
+        cache.writeAsBytesSync(bad);
+        _same(expected, await run());
+        expect(MappedFile.isMapped(cache.path), isFalse);
+        expect(cache.readAsBytesSync(), orderedEquals(good));
+      }
+      cache.deleteSync();
+      final blocked = Directory(cache.path)..createSync();
+      try {
+        _same(expected, await run());
+        expect(blocked.existsSync(), isTrue);
+      } finally {
+        blocked.deleteSync();
+      }
+    });
+
+    test(
       'public CPU logits are byte-identical to unpacked inference',
       () async {
         final a = await LocalVisionModel.load(

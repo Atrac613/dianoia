@@ -7,7 +7,8 @@ each conversation. `ChatTurn` is the same result type used by text chat.
 
 The language backbone can run on CPU, Metal or Vulkan where the existing engine
 supports it. `LocalVisionModel` quantizes the vision encoder's linear
-weights to Q8 on the first image and runs their products on the GPU with a GPU
+weights to Q8 or reuses cached Q8 weights on the first image. It runs their
+products on the GPU with a GPU
 language model, otherwise in the native CPU kernels; attention, norms and
 the projector's activations stay on the CPU. Public-API OCR and follow-up tests have run on macOS
 CPU and Metal. Initial physical iPhone timing/memory results are recorded in
@@ -17,8 +18,8 @@ layer performs synchronous CPU work, yielding between layers for cancellation.
 
 Loading checks the vision tensor metadata and keeps the weights file open.
 Keep the files unchanged until the model closes. Text-only turns skip encoder
-initialization. The first image pays for synchronous weight reads, quantization
-and any GPU upload. All sessions on the model then share that encoder.
+initialization. The first image pays for synchronous weight reads, cache
+verification or quantization, and any GPU upload. All sessions on the model then share that encoder.
 If initialization fails, the turn leaves history unchanged and the next
 image retries initialization. Closing before the first image releases the
 file without building the encoder.
@@ -78,6 +79,17 @@ a trusted installation source. The checks detect changed files and incomplete
 copies, and do not authenticate the manifest. Move/copy the whole directory
 without changing its layout. `ModelStore` can install this layout from a host
 you choose, using the pinned manifest as described below.
+
+On the first image, `loadBundle` models try to save `vision-q8.cache` in the
+bundle (about 211 MB extra for LFM3-VL 2B, outside the manifest and install
+size estimates). Subsequent loads map it on demand and check a SHA-256
+digest covering the data, tensor layout and verified configuration and
+weight hashes. This detects corruption, not malicious replacement. Only
+use bundles from trusted sources. A missing or invalid cache is rebuilt
+from the original weights. A read-only bundle still works. Close all models
+before deleting the cache to reclaim space. `ModelStore.remove` deletes it
+with the bundle. Direct checkpoint loads via `LocalVisionModel.load` have
+no verified manifest and do not use this persistent cache.
 
 The measured Q8 bundle is 2,885,204,285 bytes (2.69 GiB), compared with
 9,275,569,800 bytes (8.64 GiB) for the original checkpoint plus imported backbone

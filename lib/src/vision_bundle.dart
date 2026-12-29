@@ -244,6 +244,11 @@ final class VlBundleManifest {
 /// The manifest itself must come from a trusted package/install source; these
 /// checks detect incomplete or modified files, not manifest authenticity.
 Future<void> validateVlBundle(String directory) async {
+  await verifiedVlManifest(directory);
+}
+
+/// Returns the same manifest whose files passed validation.
+Future<VlBundleManifest> verifiedVlManifest(String directory) async {
   final manifest = VlBundleManifest.parse(
     File('$directory/$_manifest').readAsStringSync(),
   );
@@ -316,6 +321,7 @@ Future<void> validateVlBundle(String directory) async {
       cache.close();
     }
   }
+  return manifest;
 }
 
 /// Keep the checked file open until the first image or model close.

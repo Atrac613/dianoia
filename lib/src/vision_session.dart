@@ -11,6 +11,7 @@ import 'model_use.dart';
 import 'safetensors.dart';
 import 'tokenizer.dart';
 import 'tool_calls.dart';
+import 'vision_cache.dart';
 import 'vision_config.dart';
 import 'vision_encoder.dart';
 import 'vision_image.dart';
@@ -98,11 +99,13 @@ final class VisionChatRuntime {
     this.processor,
     this.config,
     this._weights,
+    this._cache,
   );
   final TextModel model;
   final BpeTokenizer tokenizer;
   final Lfm3ImageProcessor processor;
   final Lfm3VlConfig config;
+  final VisionCache? _cache;
   SafetensorsFile? _weights;
   Lfm3VisionEncoder? _encoder;
 
@@ -112,7 +115,12 @@ final class VisionChatRuntime {
 
   Lfm3VisionEncoder _loadEncoder() {
     final weights = _weights!;
-    final encoder = Lfm3VisionEncoder.fromFile(config, weights, quantize: true);
+    final encoder = Lfm3VisionEncoder.fromFile(
+      config,
+      weights,
+      quantize: true,
+      cache: _cache,
+    );
     try {
       if (model.gpu != null) encoder.useGpu();
       weights.close();

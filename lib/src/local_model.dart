@@ -13,6 +13,7 @@ import 'sampler.dart';
 import 'tokenizer.dart';
 import 'vision_backbone.dart';
 import 'vision_bundle.dart';
+import 'vision_cache.dart';
 import 'vision_config.dart';
 import 'vision_image.dart';
 import 'vision_prompt.dart';
@@ -246,6 +247,23 @@ final class LocalVisionModel {
     int contextLength = 2048,
     int threads = 4,
     int maxImageTokens = defaultMaxImageTokens,
+  }) => _load(
+    modelDir,
+    backboneDir: backboneDir,
+    backend: backend,
+    contextLength: contextLength,
+    threads: threads,
+    maxImageTokens: maxImageTokens,
+  );
+
+  static Future<LocalVisionModel> _load(
+    String modelDir, {
+    required String backboneDir,
+    required InferenceBackend backend,
+    required int contextLength,
+    required int threads,
+    required int maxImageTokens,
+    VisionCache? cache,
   }) async {
     validateVlBackbone(modelDir, backboneDir);
     final config = Lfm3VlConfig.load(modelDir);
@@ -277,7 +295,14 @@ final class LocalVisionModel {
     try {
       final vision = openVisionWeights(modelDir, config);
       return LocalVisionModel._(
-        VisionChatRuntime(language, tokenizer, processor, config, vision),
+        VisionChatRuntime(
+          language,
+          tokenizer,
+          processor,
+          config,
+          vision,
+          cache,
+        ),
         language.gpu == null ? InferenceBackend.cpu : InferenceBackend.gpu,
       );
     } catch (_) {
@@ -290,8 +315,9 @@ final class LocalVisionModel {
   /// recorded file's size and SHA-256 before opening native model resources.
   /// The original checkpoint and full imported backbone are not needed.
   /// As with [load], keep the files unchanged until [close]. The first image
-  /// reads and quantizes the vision weights, so that turn can fail on I/O or
-  /// allocation even after a successful load.
+  /// maps a matching vision-q8.cache or quantizes the weights and tries to
+  /// save that cache in the bundle. This can require additional disk space
+  /// (about 211 MB for LFM3-VL 2B). Image chat also works without write access.
   static Future<LocalVisionModel> loadBundle(
     String directory, {
     InferenceBackend backend = InferenceBackend.auto,
@@ -299,9 +325,14 @@ final class LocalVisionModel {
     int threads = 4,
     int maxImageTokens = defaultMaxImageTokens,
   }) async {
-    await validateVlBundle(directory);
-    return load(
+    final manifest = await verifiedVlManifest(directory);
+    return _load(
       directory,
+      cache: VisionCache(
+        directory,
+        manifest.files['model.safetensors']!.sha256,
+        manifest.files['config.json']!.sha256,
+      ),
       backboneDir: '$directory/language',
       backend: backend,
       contextLength: contextLength,
