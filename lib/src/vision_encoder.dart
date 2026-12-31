@@ -239,7 +239,7 @@ final class Lfm3VisionEncoder {
           for (var dy = 0; dy < c.spatialMergeSize; dy++)
             for (var dx = 0; dx < c.spatialMergeSize; dx++) (by + dy, bx + dx),
     ];
-    final rasterToToken = List<int>.filled(n, 0);
+    final rasterToToken = Int32List(n);
     for (var i = 0; i < n; i++) {
       rasterToToken[positions[i].$1 * gw + positions[i].$2] = i;
     }
@@ -257,9 +257,13 @@ final class Lfm3VisionEncoder {
       final a = _norm(x, '${prefix}ffn_norm.weight', h, c.normEps);
       final gate = _linear('${f}w1', a, c.intermediateSize, h, n);
       final up = _linear('${f}w3', a, c.intermediateSize, h, n);
-      for (var j = 0; j < gate.length; j++) {
-        gate[j] = gate[j] / (1 + math.exp(-gate[j]));
-        gate[j] *= up[j];
+      if (NativeKernels.isLoaded && NativeKernels.instance.visionOps) {
+        nativeVisionSilu(gate, up);
+      } else {
+        for (var j = 0; j < gate.length; j++) {
+          gate[j] = gate[j] / (1 + math.exp(-gate[j]));
+          gate[j] *= up[j];
+        }
       }
       _add(x, _linear('${f}w2', gate, h, c.intermediateSize, n));
       yield ('layer.$i', x);
@@ -363,7 +367,7 @@ final class Lfm3VisionEncoder {
     Float32List x,
     String p,
     List<(int, int)> positions,
-    List<int> rasterToToken,
+    Int32List rasterToToken,
     int gh,
     int gw,
   ) {
@@ -371,14 +375,24 @@ final class Lfm3VisionEncoder {
     final h = c.hiddenSize;
     final n = positions.length;
     final bc = _linear('${p}in_proj', x, 3 * h, h, n);
+    final kernel = _weights['${p}spatial_conv.weight']!;
+    final k = c.convKernelSize;
+    if (NativeKernels.isLoaded && NativeKernels.instance.visionOps) {
+      final mixed = nativeVisionConv(
+        bc,
+        kernel,
+        rasterToToken,
+        width: gw,
+        kernelSize: k,
+      );
+      return _linear('${p}out_proj', mixed, h, h, n);
+    }
     final gated = Float32List(n * h);
     for (var t = 0; t < n; t++) {
       for (var j = 0; j < h; j++) {
         gated[t * h + j] = bc[t * 3 * h + j] * bc[t * 3 * h + 2 * h + j];
       }
     }
-    final kernel = _weights['${p}spatial_conv.weight']!;
-    final k = c.convKernelSize;
     final mixed = Float32List(n * h);
     for (var t = 0; t < n; t++) {
       final (y, x) = positions[t];

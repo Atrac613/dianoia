@@ -807,6 +807,104 @@ void nativeFullAttention(
   );
 }
 
+@Native<Void Function(Pointer<Float>, Pointer<Float>, Int64, Int64)>(
+  symbol: 'lab_vision_silu',
+  isLeaf: true,
+)
+external void _visionSilu(
+  Pointer<Float> gate,
+  Pointer<Float> up,
+  int count,
+  int threads,
+);
+
+/// Replaces gate with SiLU(gate) * up, rounding the SiLU to float32 first.
+void nativeVisionSilu(Float32List gate, Float32List up) {
+  if (gate.isEmpty || gate.length != up.length || gate.buffer == up.buffer) {
+    throw ArgumentError('vision SiLU needs separate, equal nonempty vectors');
+  }
+  _visionSilu(
+    gate.address,
+    up.address,
+    gate.length,
+    NativeKernels.instance.threads,
+  );
+}
+
+@Native<
+  Void Function(
+    Pointer<Float>,
+    Pointer<Float>,
+    Pointer<Int32>,
+    Pointer<Float>,
+    Int64,
+    Int64,
+    Int64,
+    Int64,
+    Int64,
+  )
+>(symbol: 'lab_vision_conv', isLeaf: true)
+external void _visionConv(
+  Pointer<Float> bc,
+  Pointer<Float> kernel,
+  Pointer<Int32> tokens,
+  Pointer<Float> out,
+  int height,
+  int width,
+  int channels,
+  int k,
+  int threads,
+);
+
+/// Gated depthwise convolution of [bc] (one row of three channel vectors
+/// per patch). [tokens] maps raster positions to the encoder's merge order.
+Float32List nativeVisionConv(
+  Float32List bc,
+  Float32List kernel,
+  Int32List tokens, {
+  required int width,
+  required int kernelSize,
+}) {
+  final n = tokens.length;
+  if (n == 0 ||
+      width <= 0 ||
+      n % width != 0 ||
+      bc.isEmpty ||
+      bc.length % (3 * n) != 0 ||
+      kernelSize <= 0 ||
+      kernelSize.isEven) {
+    throw ArgumentError('vision convolution: bad shapes');
+  }
+  final channels = bc.length ~/ (3 * n);
+  final area = kernel.length ~/ channels;
+  if (kernel.length % channels != 0 ||
+      area % kernelSize != 0 ||
+      area ~/ kernelSize != kernelSize) {
+    throw ArgumentError('vision convolution: bad kernel shape');
+  }
+  // Each worker writes a different token. Repeated indices would race.
+  final seen = Uint8List(n);
+  for (final t in tokens) {
+    if (t < 0 || t >= n || seen[t] != 0) {
+      throw ArgumentError('vision convolution: invalid token permutation');
+    }
+    seen[t] = 1;
+  }
+  final out = Float32List(n * channels);
+  _visionConv(
+    bc.address,
+    kernel.address,
+    tokens.address,
+    out.address,
+    n ~/ width,
+    width,
+    channels,
+    kernelSize,
+    NativeKernels.instance.threads,
+  );
+  return out;
+}
+
 /// Process-wide settings of the native kernels.
 final class NativeKernels {
   NativeKernels._(
@@ -815,6 +913,7 @@ final class NativeKernels {
     this.attention,
     this.splits,
     this.halves,
+    this.visionOps,
   );
 
   static NativeKernels? _instance;
@@ -844,19 +943,22 @@ final class NativeKernels {
       }
     } else if (Platform.isAndroid) {
       _openGlobal(path);
-    } else {
-      DynamicLibrary.open(path);
     }
-    // A library from elsewhere (the lab's, for parity checks) may predate
-    // split attention.
-    final splits =
-        path == null ||
-        DynamicLibrary.open(path).providesSymbol('lab_attention_split');
-    // ...or a half KV cache.
-    final halves =
-        path == null ||
-        DynamicLibrary.open(path).providesSymbol('lab_attention_split_f16');
-    _instance = NativeKernels._(threads, int8Inputs, attention, splits, halves);
+    // External libraries, including the lab's, may predate newer kernels.
+    final library = path == null ? null : DynamicLibrary.open(path);
+    bool supports(String symbol) => library?.providesSymbol(symbol) ?? true;
+    final splits = supports('lab_attention_split');
+    final halves = supports('lab_attention_f16');
+    final visionOps =
+        supports('lab_vision_conv') && supports('lab_vision_silu');
+    _instance = NativeKernels._(
+      threads,
+      int8Inputs,
+      attention,
+      splits,
+      halves,
+      visionOps,
+    );
   }
 
   /// Whether the kernels can be called: built for this platform by the
@@ -907,6 +1009,9 @@ final class NativeKernels {
   /// Whether the library reads and writes a half KV cache
   /// (KvCacheFormat.f16: `lab_f32_to_f16`, `lab_attention_f16`, ...).
   final bool halves;
+
+  /// Older external libraries lack the vision convolution and SiLU kernels.
+  final bool visionOps;
 
   // Input-quantization scratch, grown on demand.
   Pointer<Int8> _xq = nullptr;

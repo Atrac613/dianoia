@@ -13,7 +13,7 @@
 // The kernels are written for arm64 NEON. On x86-64 (Windows) each has a
 // twin in SSE and AVX2 that does the same float operations in the same
 // order, four lanes wide and fused where NEON fuses, so a matrix product
-// gives the arm64 result bit for bit. Only expf, from each platform's C
+// gives the arm64 result bit for bit. Only exp and expf, from each platform's C
 // library, may differ.
 
 #if defined(__aarch64__) || defined(_M_ARM64)
@@ -583,6 +583,101 @@ LAB_EXPORT void lab_gemv_q8(const int8_t* qs, const float* scales, const float* 
                             int8_t* xq, float* xs, float* y, int64_t rows, int64_t cols,
                             int64_t threads, int64_t mode) {
   lab_gemm_q8(qs, scales, x, xq, xs, y, rows, cols, 1, threads, mode);
+}
+
+// ---------------------------------------------------------------- vision
+// Each chunk owns disjoint output rows. The Dart caller supplies the same
+// raster-to-token permutation as the reference encoder.
+typedef void (*VisionChunk)(const void*, int64_t, int64_t);
+
+static void vision_parallel(int64_t threads, int64_t tasks, VisionChunk fn, const void* job) {
+  if (threads <= 1 || tasks <= 1) {
+    fn(job, 0, 1);
+    return;
+  }
+  const int64_t workers = threads < tasks ? threads : tasks;
+#ifdef __APPLE__
+  dispatch_apply((size_t)workers, DISPATCH_APPLY_AUTO, ^(size_t w) {
+    fn(job, (int64_t)w, workers);
+  });
+#else
+  const int64_t runs = workers * CHUNKS_PER_THREAD;
+  const int64_t chunks = runs < tasks ? runs : tasks;
+#ifdef _WIN32
+  parallel_chunks(workers, chunks, fn, job);
+#else
+#pragma omp parallel for num_threads((int)workers) schedule(dynamic, 1)
+  for (int64_t c = 0; c < chunks; c++) fn(job, c, chunks);
+#endif
+#endif
+}
+
+typedef struct {
+  float* gate;
+  const float* up;
+  int64_t count;
+} VisionGate;
+
+static void vision_gate_chunk(const void* job, int64_t chunk, int64_t chunks) {
+  const VisionGate* g = (const VisionGate*)job;
+  const int64_t end = g->count * (chunk + 1) / chunks;
+  for (int64_t i = g->count * chunk / chunks; i < end; i++) {
+    const double x = g->gate[i];
+    // Dart stores the SiLU in a Float32List before multiplying by up.
+    const float silu = (float)(x / (1.0 + exp(-x)));
+    g->gate[i] = silu * g->up[i];
+  }
+}
+
+LAB_EXPORT void lab_vision_silu(float* gate, const float* up, int64_t count, int64_t threads) {
+  const VisionGate job = {gate, up, count};
+  vision_parallel(threads, (count + 1023) / 1024, vision_gate_chunk, &job);
+}
+
+typedef struct {
+  const float *bc, *kernel;
+  const int32_t* tokens;
+  float* out;
+  int64_t height, width, channels, k;
+} VisionConv;
+
+static void vision_conv_chunk(const void* job, int64_t chunk, int64_t chunks) {
+  const VisionConv* v = (const VisionConv*)job;
+  const int64_t n = v->height * v->width, h = v->channels, k = v->k;
+  const int64_t end = n * (chunk + 1) / chunks;
+  // Tile channels so scratch stays bounded independently of the model.
+  enum { TILE = 128 };
+  for (int64_t i = n * chunk / chunks; i < end; i++) {
+    const int64_t t = v->tokens[i], y = i / v->width, x = i % v->width;
+    for (int64_t base = 0; base < h; base += TILE) {
+      const int64_t count = h - base < TILE ? h - base : TILE;
+      double sums[TILE] = {0};
+      for (int64_t ky = 0; ky < k; ky++) {
+        const int64_t row = y + ky - k / 2;
+        if (row < 0 || row >= v->height) continue;
+        for (int64_t kx = 0; kx < k; kx++) {
+          const int64_t col = x + kx - k / 2;
+          if (col < 0 || col >= v->width) continue;
+          const int64_t src = v->tokens[row * v->width + col];
+          const float* in = v->bc + src * 3 * h + base;
+          for (int64_t j = 0; j < count; j++) {
+            const float gated = in[j] * in[2 * h + j];
+            sums[j] += (double)gated * v->kernel[((base + j) * k + ky) * k + kx];
+          }
+        }
+      }
+      for (int64_t j = 0; j < count; j++) {
+        v->out[t * h + base + j] = (float)sums[j] * v->bc[t * 3 * h + h + base + j];
+      }
+    }
+  }
+}
+
+LAB_EXPORT void lab_vision_conv(const float* bc, const float* kernel, const int32_t* tokens,
+                                float* out, int64_t height, int64_t width, int64_t channels,
+                                int64_t k, int64_t threads) {
+  const VisionConv job = {bc, kernel, tokens, out, height, width, channels, k};
+  vision_parallel(threads, height * width, vision_conv_chunk, &job);
 }
 
 // ---------------------------------------------------------------- attention

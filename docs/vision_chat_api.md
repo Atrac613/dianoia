@@ -8,9 +8,9 @@ each conversation. `ChatTurn` is the same result type used by text chat.
 The language backbone can run on CPU, Metal or Vulkan where the existing engine
 supports it. `LocalVisionModel` quantizes the vision encoder's linear
 weights to Q8 or reuses cached Q8 weights on the first image. It runs their
-products on the GPU with a GPU
-language model, otherwise in the native CPU kernels; attention, norms and
-the projector's activations stay on the CPU. Public-API OCR and follow-up tests have run on macOS
+products on the same backend as the language model. Native CPU kernels
+run spatial convolution and the feed-forward SiLU gate on both backends.
+Attention, norms and the projector's activations also stay on the CPU. Public-API OCR and follow-up tests have run on macOS
 CPU and Metal. Initial physical iPhone timing/memory results are recorded in
 the [device report](lfm3_vl_iphone_validation_2026-11-01.md); Android/Vulkan vision
 conversations remain unvalidated. Run loading and inference in a single worker isolate: each vision
