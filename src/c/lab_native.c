@@ -1306,10 +1306,20 @@ LAB_EXPORT void lab_attention_split(const float* q, const float* keys, const flo
 // with no mask and no output gate.
 //   q, out          [n, heads * hd]
 //   keys, values    [n, kv_heads * hd]
-// Query head h reads KV head h / (heads / kv_heads). Each (token, head) is a
-// task as in lab_attention: the scores against every key, scaled by `scale`,
+// Query head h reads KV head h / (heads / kv_heads). Each (token, head) uses
+// the scores against every key, scaled by `scale`,
 // a float32 softmax, then the values weighted by the exponentials and the
 // row divided by their sum once at the end. hd must be a multiple of 4.
+
+static float full_attention_weights(float* scores, int64_t n, float max) {
+  float sum = 0.0f;
+  for (int64_t s = 0; s < n; s++) {
+    const float e = expf(scores[s] - max);
+    scores[s] = e;
+    sum += e;
+  }
+  return 1.0f / sum;
+}
 
 static void attend_full_one(const float* q, const float* keys, const float* values, float* out,
                             float* scores, int64_t t, int64_t h, int64_t n, int64_t heads,
@@ -1323,13 +1333,7 @@ static void attend_full_one(const float* q, const float* keys, const float* valu
     scores[s] = v;
     if (v > max) max = v;
   }
-  float sum = 0.0f;
-  for (int64_t s = 0; s < n; s++) {
-    const float e = expf(scores[s] - max);
-    scores[s] = e;
-    sum += e;
-  }
-  const float inv = 1.0f / sum;
+  const float inv = full_attention_weights(scores, n, max);
   const float* v0 = values + kvo;
   float* o = out + t * q_dim + h * hd;
   int64_t d = 0;
@@ -1377,58 +1381,103 @@ static void attend_full_one(const float* q, const float* keys, const float* valu
 #endif
 }
 
-#ifdef _WIN32
+#ifdef LAB_NEON
+// Four consecutive queries of one head share each K and V load. Keep the
+// two dot_hd accumulators and the key order of attend_full_one for each row.
+static void attend_full_four(const float* q, const float* keys, const float* values,
+                             float* out, float* scores, int64_t n, int64_t q_dim,
+                             int64_t kv_dim, int64_t hd, float scale) {
+  float max[4] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY};
+  for (int64_t s = 0; s < n; s++) {
+    const float* k = keys + s * kv_dim;
+    float32x4_t lo[4] = {0}, hi[4] = {0};
+    for (int64_t d = 0; d < hd; d += 8) {
+      const float32x4_t k0 = vld1q_f32(k + d), k1 = vld1q_f32(k + d + 4);
+      for (int i = 0; i < 4; i++) {
+        const float* row = q + i * q_dim + d;
+        lo[i] = vfmaq_f32(lo[i], vld1q_f32(row), k0);
+        hi[i] = vfmaq_f32(hi[i], vld1q_f32(row + 4), k1);
+      }
+    }
+    for (int i = 0; i < 4; i++) {
+      const float v = lane_sum(vaddq_f32(lo[i], hi[i])) * scale;
+      scores[i * n + s] = v;
+      if (v > max[i]) max[i] = v;
+    }
+  }
+  float inv[4];
+  for (int i = 0; i < 4; i++) {
+    inv[i] = full_attention_weights(scores + i * n, n, max[i]);
+  }
+  for (int64_t d = 0; d < hd; d += 16) {
+    float32x4_t acc[4][4] = {0};
+    for (int64_t s = 0; s < n; s++) {
+      const float* row = values + s * kv_dim + d;
+      for (int j = 0; j < 4; j++) {
+        const float32x4_t v = vld1q_f32(row + 4 * j);
+        for (int i = 0; i < 4; i++) {
+          acc[i][j] = vfmaq_n_f32(acc[i][j], v, scores[i * n + s]);
+        }
+      }
+    }
+    for (int i = 0; i < 4; i++) {
+      for (int j = 0; j < 4; j++) {
+        vst1q_f32(out + i * q_dim + d + 4 * j, vmulq_n_f32(acc[i][j], inv[i]));
+      }
+    }
+  }
+}
+#endif
+
 typedef struct {
   const float *q, *keys, *values;
   float* out;
-  int64_t tasks, n, heads, kv_heads, hd;
+  int64_t tasks, n, heads, kv_heads, hd, batch;
   float scale;
 } FullAttention;
 
 static void full_attention_chunk(const void* job, int64_t c, int64_t chunks) {
   const FullAttention* a = (const FullAttention*)job;
-  float* scores = (float*)malloc((size_t)a->n * sizeof(float));
+  float* scores = (float*)malloc((size_t)a->n * a->batch * sizeof(float));
   for (int64_t k = a->tasks * c / chunks; k < a->tasks * (c + 1) / chunks; k++) {
+#ifdef LAB_NEON
+    if (a->batch == 4) {
+      // Visit all query blocks for one head before moving to the next.
+      const int64_t blocks = a->n / 4;
+      const int64_t h = k / blocks, t = (k % blocks) * 4;
+      const int64_t qo = (t * a->heads + h) * a->hd;
+      const int64_t kvo = h / (a->heads / a->kv_heads) * a->hd;
+      attend_full_four(a->q + qo, a->keys + kvo, a->values + kvo, a->out + qo, scores,
+                       a->n, a->heads * a->hd, a->kv_heads * a->hd, a->hd, a->scale);
+      continue;
+    }
+#endif
     attend_full_one(a->q, a->keys, a->values, a->out, scores, k / a->heads, k % a->heads, a->n,
                     a->heads, a->kv_heads, a->hd, a->scale);
   }
   free(scores);
 }
-#endif
 
 LAB_EXPORT void lab_attention_full(const float* q, const float* keys, const float* values,
                                    float* out, int64_t n, int64_t heads, int64_t kv_heads,
                                    int64_t hd, double scale, int64_t threads) {
-  const int64_t tasks = n * heads;
+  int64_t batch = 1;
+#ifdef LAB_NEON
+  if (n % 4 == 0 && hd % 16 == 0) batch = 4;
+#endif
+  const int64_t tasks = (n / batch) * heads;
   const int64_t workers = threads < 1 ? 1 : (threads > tasks ? tasks : threads);
-  const float s = (float)scale;
-#ifdef _WIN32
-  const FullAttention a = {q, keys, values, out, tasks, n, heads, kv_heads, hd, s};
-  const int64_t runs = workers * CHUNKS_PER_THREAD;
-  parallel_chunks(workers, runs < tasks ? runs : tasks, full_attention_chunk, &a);
-#elif defined(__APPLE__)
-  // Tasks go out in runs, CHUNKS_PER_THREAD per worker, so a slower core
-  // takes fewer of them.
+  const FullAttention a = {q, keys, values, out, tasks, n, heads, kv_heads, hd, batch, (float)scale};
   const int64_t runs = workers * CHUNKS_PER_THREAD < tasks ? workers * CHUNKS_PER_THREAD : tasks;
+#ifdef _WIN32
+  parallel_chunks(workers, runs, full_attention_chunk, &a);
+#elif defined(__APPLE__)
   dispatch_apply((size_t)runs, DISPATCH_APPLY_AUTO, ^(size_t r) {
-    float* scores = (float*)malloc((size_t)n * sizeof(float));
-    for (int64_t k = tasks * (int64_t)r / runs; k < tasks * ((int64_t)r + 1) / runs; k++) {
-      attend_full_one(q, keys, values, out, scores, k / heads, k % heads, n, heads, kv_heads, hd,
-                      s);
-    }
-    free(scores);
+    full_attention_chunk(&a, (int64_t)r, runs);
   });
 #else
-#pragma omp parallel num_threads((int)workers)
-  {
-    float* scores = (float*)malloc((size_t)n * sizeof(float));
-#pragma omp for schedule(dynamic, 16)
-    for (int64_t k = 0; k < tasks; k++) {
-      attend_full_one(q, keys, values, out, scores, k / heads, k % heads, n, heads, kv_heads, hd,
-                      s);
-    }
-    free(scores);
-  }
+#pragma omp parallel for num_threads((int)workers) schedule(dynamic, 1)
+  for (int64_t r = 0; r < runs; r++) full_attention_chunk(&a, r, runs);
 #endif
 }
 

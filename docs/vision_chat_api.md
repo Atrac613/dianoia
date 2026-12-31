@@ -12,7 +12,10 @@ products on the same backend as the language model. Native CPU kernels
 run float32 patch projection, RMS normalization, spatial convolution and
 the feed-forward SiLU gate on both backends. Patch widths that are not
 multiples of four use the Dart projection. Attention and the projector's
-activations also stay on the CPU. Public-API OCR and follow-up tests have run on macOS
+activations also stay on the CPU. On ARM64, full attention shares key and
+value loads across four queries when the token count is divisible by four
+and the head dimension by 16. Other shapes use one query at a time.
+Public-API OCR and follow-up tests have run on macOS
 CPU and Metal. Initial physical iPhone timing/memory results are recorded in
 the [device report](lfm3_vl_iphone_validation_2026-11-01.md); Android/Vulkan vision
 conversations remain unvalidated. Run loading and inference in a single worker isolate: each vision

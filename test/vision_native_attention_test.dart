@@ -72,7 +72,10 @@ void _tests() {
   // counts that do not divide into threads or runs.
   for (final (n, heads, kvHeads, d) in [
     (1, 2, 1, 16),
+    (4, 1, 1, 16),
     (5, 4, 2, 8),
+    (8, 4, 4, 20),
+    (12, 6, 2, 64),
     (37, 4, 4, 12),
     (130, 16, 8, 64),
   ]) {
@@ -98,6 +101,59 @@ void _tests() {
         expect(out[i], closeTo(expected[i], 1e-5 + 1e-5 * expected[i].abs()));
       }
     });
+  }
+
+  // Eight zero lanes leave the dot product unchanged but force the
+  // single-query path. Compare the original channels bit for bit.
+  for (final (n, heads, kvHeads, d) in [
+    (4, 1, 1, 16),
+    (20, 6, 3, 32),
+    (196, 16, 8, 64),
+  ]) {
+    test(
+      'preserves single-query rounding: n=$n heads=$heads/$kvHeads d=$d',
+      () {
+        final q = values(n * heads * d);
+        final k = values(n * kvHeads * d), v = values(n * kvHeads * d);
+        Float32List pad(Float32List x) {
+          final padded = Float32List(x.length ~/ d * (d + 8));
+          for (var i = 0; i < x.length ~/ d; i++) {
+            padded.setRange(i * (d + 8), i * (d + 8) + d, x, i * d);
+          }
+          return padded;
+        }
+
+        final expected = Float32List(n * heads * (d + 8));
+        final actual = Float32List(q.length);
+        final scale = 1 / math.sqrt(d);
+        nativeFullAttention(
+          pad(q),
+          pad(k),
+          pad(v),
+          expected,
+          n: n,
+          heads: heads,
+          kvHeads: kvHeads,
+          headDim: d + 8,
+          scale: scale,
+        );
+        nativeFullAttention(
+          q,
+          k,
+          v,
+          actual,
+          n: n,
+          heads: heads,
+          kvHeads: kvHeads,
+          headDim: d,
+          scale: scale,
+        );
+        expect(
+          Uint32List.sublistView(pad(actual)),
+          orderedEquals(Uint32List.sublistView(expected)),
+        );
+      },
+    );
   }
 
   test('rejects shapes it cannot read', () {
