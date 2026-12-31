@@ -264,6 +264,7 @@ final class LocalVisionModel {
     required int threads,
     required int maxImageTokens,
     VisionCache? cache,
+    BpeTokenizer? preparedTokenizer,
   }) async {
     validateVlBackbone(modelDir, backboneDir);
     final config = Lfm3VlConfig.load(modelDir);
@@ -276,7 +277,9 @@ final class LocalVisionModel {
         config.vision.inChannels != 3) {
       throw const FormatException('processor and vision configuration differ');
     }
-    final tokenizer = BpeTokenizer.load(modelDir, validateCopyIn: backboneDir);
+    final tokenizer =
+        preparedTokenizer ??
+        BpeTokenizer.load(modelDir, validateCopyIn: backboneDir);
     // Verify special tokens using the same path as real visual prompts.
     prepareVisionPrompt(
       [],
@@ -325,9 +328,10 @@ final class LocalVisionModel {
     int threads = 4,
     int maxImageTokens = defaultMaxImageTokens,
   }) async {
-    final manifest = await verifiedVlManifest(directory);
+    final (manifest, tokenizer) = await prepareVlBundle(directory);
     return _load(
       directory,
+      preparedTokenizer: tokenizer,
       cache: VisionCache(
         directory,
         manifest.files['model.safetensors']!.sha256,

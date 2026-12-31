@@ -74,7 +74,10 @@ final model = await LocalVisionModel.loadBundle(
 ```
 
 Loading verifies the size and SHA-256 of every required file before native
-loading. This reads the entire bundle on each load; the manifest must come from
+loading. Two worker isolates check the language and vision weights in
+parallel. The caller verifies the remaining files, including both tokenizer
+copies, before parsing the tokenizer. Loading waits for all checks to finish,
+including on failure. Each load reads the entire bundle. The manifest must come from
 a trusted installation source. The checks detect changed files and incomplete
 copies, and do not authenticate the manifest. Move/copy the whole directory
 without changing its layout. `ModelStore` can install this layout from a host

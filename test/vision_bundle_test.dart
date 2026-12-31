@@ -238,21 +238,40 @@ void main() {
       },
     );
 
-    test('same-size payload corruption fails before model mapping', () async {
-      final file = File('$bundle/LICENSE');
-      final bytes = file.readAsBytesSync();
-      try {
-        final changed = Uint8List.fromList(bytes)..[0] ^= 1;
-        file.writeAsBytesSync(changed);
-        await expectLater(
-          LocalVisionModel.loadBundle(bundle, backend: InferenceBackend.cpu),
-          throwsFormatException,
-        );
-        expect(MappedFile.isMapped('$bundle/language/lfm3-q8.cache'), isFalse);
-      } finally {
-        file.writeAsBytesSync(bytes);
-      }
-    });
+    for (final name in [
+      'LICENSE',
+      'tokenizer.json',
+      'language/tokenizer.json',
+      'model.safetensors',
+      'language/model.safetensors',
+      'language/lfm3-q8.cache',
+    ]) {
+      test('rejects same-size corruption of $name before mapping', () async {
+        final file = File('$bundle/$name');
+        final bytes = file.readAsBytesSync();
+        try {
+          final changed = Uint8List.fromList(bytes)..[0] ^= 1;
+          file.writeAsBytesSync(changed);
+          await expectLater(
+            LocalVisionModel.loadBundle(bundle, backend: InferenceBackend.cpu),
+            throwsA(
+              isA<FormatException>().having(
+                (e) => e.message,
+                'message',
+                'VL bundle file failed integrity check: $name',
+              ),
+            ),
+          );
+          expect(
+            MappedFile.isMapped('$bundle/language/lfm3-q8.cache'),
+            isFalse,
+          );
+          expect(MappedFile.isMapped('$bundle/vision-q8.cache'), isFalse);
+        } finally {
+          file.writeAsBytesSync(bytes);
+        }
+      });
+    }
 
     test(
       'rejects unsupported manifests and unrecorded alternative caches',

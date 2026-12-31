@@ -3,6 +3,7 @@ library;
 
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 
 import 'config.dart';
 import 'native.dart';
@@ -10,6 +11,7 @@ import 'q8_cache.dart';
 import 'quant.dart';
 import 'safetensors.dart';
 import 'sha256.dart';
+import 'tokenizer.dart';
 import 'vision_backbone.dart';
 import 'vision_config.dart';
 import 'vision_encoder.dart';
@@ -249,6 +251,54 @@ Future<void> validateVlBundle(String directory) async {
 
 /// Returns the same manifest whose files passed validation.
 Future<VlBundleManifest> verifiedVlManifest(String directory) async {
+  final manifest = _readManifest(directory);
+  await _verifyFiles(directory, manifest, manifest.files.keys);
+  _checkBackbone(directory, manifest);
+  return manifest;
+}
+
+/// Verify the weight files while the caller checks metadata and prepares
+/// its own tokenizer. Installation only needs [verifiedVlManifest].
+Future<(VlBundleManifest, BpeTokenizer)> prepareVlBundle(
+  String directory,
+) async {
+  final manifest = _readManifest(directory);
+  final language = [
+    'language/lfm3-${manifest.weights}.cache',
+    'language/model.safetensors',
+  ];
+  const vision = ['model.safetensors'];
+  final metadata = manifest.files.keys.where(
+    (name) => !language.contains(name) && !vision.contains(name),
+  );
+  late final BpeTokenizer tokenizer;
+  Future<void> prepareTokenizer() async {
+    await _verifyFiles(directory, manifest, metadata);
+    tokenizer = BpeTokenizer.load(
+      directory,
+      validateCopyIn: '$directory/language',
+    );
+  }
+
+  // Wait for every file to close even on failure. No model resources or
+  // cache mappings are opened until all three operations have succeeded.
+  await Future.wait<void>([
+    _verifyWeights(directory, manifest, language),
+    _verifyWeights(directory, manifest, vision),
+    prepareTokenizer(),
+  ]);
+  _checkBackbone(directory, manifest);
+  return (manifest, tokenizer);
+}
+
+// Keep the parsed vocabulary out of the worker closures.
+Future<void> _verifyWeights(
+  String directory,
+  VlBundleManifest manifest,
+  List<String> names,
+) => Isolate.run(() => _verifyFiles(directory, manifest, names));
+
+VlBundleManifest _readManifest(String directory) {
   final manifest = VlBundleManifest.parse(
     File('$directory/$_manifest').readAsStringSync(),
   );
@@ -258,16 +308,26 @@ Future<VlBundleManifest> verifiedVlManifest(String directory) async {
       'VL bundle contains an unrecorded alternative cache',
     );
   }
-  for (final entry in manifest.files.entries) {
-    final file = File('$directory/${entry.key}');
+  return manifest;
+}
+
+Future<void> _verifyFiles(
+  String directory,
+  VlBundleManifest manifest,
+  Iterable<String> names,
+) async {
+  for (final name in names) {
+    final spec = manifest.files[name]!;
+    final file = File('$directory/$name');
     if (!file.existsSync() ||
-        file.lengthSync() != entry.value.bytes ||
-        await sha256OfFile(file) != entry.value.sha256) {
-      throw FormatException(
-        'VL bundle file failed integrity check: ${entry.key}',
-      );
+        file.lengthSync() != spec.bytes ||
+        await sha256OfFile(file) != spec.sha256) {
+      throw FormatException('VL bundle file failed integrity check: $name');
     }
   }
+}
+
+void _checkBackbone(String directory, VlBundleManifest manifest) {
   validateVlBackbone(directory, '$directory/language');
   if (manifest.inputEmbedding == 'bf16') {
     final c = TextModelConfig.load('$directory/language');
@@ -321,7 +381,6 @@ Future<VlBundleManifest> verifiedVlManifest(String directory) async {
       cache.close();
     }
   }
-  return manifest;
 }
 
 /// Keep the checked file open until the first image or model close.
