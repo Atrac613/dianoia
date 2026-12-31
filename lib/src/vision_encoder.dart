@@ -321,9 +321,15 @@ final class Lfm3VisionEncoder {
     bool bias = false,
   }) {
     if (_closed) throw StateError('vision encoder is closed');
+    final w = _weights['$name.weight'];
+    if (name == '${_v}patchifier' &&
+        cols % 4 == 0 &&
+        NativeKernels.isLoaded &&
+        NativeKernels.instance.visionPatchNorm) {
+      return nativeVisionPatch(x, w!, cols);
+    }
     final result = Float32List(n * rows);
     final matrix = _native['$name.weight'];
-    final w = _weights['$name.weight'];
     if (matrix != null) {
       final gpu = _gpu;
       if (gpu != null) {
@@ -356,9 +362,13 @@ final class Lfm3VisionEncoder {
   }
 
   Float32List _norm(Float32List x, String name, int width, double eps) {
+    final weight = _weights[name]!;
+    if (NativeKernels.isLoaded && NativeKernels.instance.visionPatchNorm) {
+      return nativeVisionRmsNorm(x, weight, eps);
+    }
     final result = Float32List(x.length);
     for (var offset = 0; offset < x.length; offset += width) {
-      rmsNorm(x, _weights[name]!, result, offset, offset, width, eps);
+      rmsNorm(x, weight, result, offset, offset, width, eps);
     }
     return result;
   }

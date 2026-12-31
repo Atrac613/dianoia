@@ -12,6 +12,49 @@ void main() {
     ]);
 
     for (final threads in [1, 4]) {
+      for (final (n, rows, cols) in [
+        (1, 3, 4),
+        (3, 8, 36),
+        (4, 2, 24),
+        (5, 7, 68),
+        (6, 6, 32),
+        (19, 10, 100),
+        (20, 32, 1536),
+      ]) {
+        test('patch projection $n x $rows x $cols, $threads threads', () {
+          NativeKernels.load(null, threads: threads);
+          expect(NativeKernels.instance.visionPatchNorm, isTrue);
+          final input = values(n * cols);
+          final weight = values(rows * cols);
+          final expected = Float32List(n * rows);
+          gemm(weight, input, expected, rows, cols, n);
+          final actual = nativeVisionPatch(input, weight, cols);
+          expect(
+            Uint32List.sublistView(actual),
+            orderedEquals(Uint32List.sublistView(expected)),
+          );
+        });
+      }
+
+      test('RMSNorm preserves row order and rounding, $threads threads', () {
+        NativeKernels.load(null, threads: threads);
+        for (final width in [1, 7, 64, 1024]) {
+          final x = values(13 * width)..fillRange(0, width, 0);
+          final weight = values(width);
+          const eps = 1e-5;
+          final expected = Float32List(x.length);
+          for (var i = 0; i < x.length; i += width) {
+            rmsNorm(x, weight, expected, i, i, width, eps);
+          }
+          final actual = nativeVisionRmsNorm(x, weight, eps);
+          expect(
+            Uint32List.sublistView(actual),
+            orderedEquals(Uint32List.sublistView(expected)),
+            reason: 'width $width',
+          );
+        }
+      });
+
       test('SiLU preserves the intermediate rounding, $threads threads', () {
         NativeKernels.load(null, threads: threads);
         final gate = values(12347)..setAll(0, [-1000, -0.0, 0, 1000]);
@@ -116,6 +159,24 @@ void main() {
       expect(() => conv(weights: 8), throwsArgumentError);
       expect(
         () => nativeVisionSilu(Float32List(1), Float32List(2)),
+        throwsArgumentError,
+      );
+      for (final cols in [0, -4, 2, 8, 16]) {
+        expect(
+          () => nativeVisionPatch(values(12), values(16), cols),
+          throwsArgumentError,
+        );
+      }
+      expect(
+        () => nativeVisionPatch(values(12), values(15), 4),
+        throwsArgumentError,
+      );
+      expect(
+        () => nativeVisionRmsNorm(values(7), values(3), 1e-5),
+        throwsArgumentError,
+      );
+      expect(
+        () => nativeVisionRmsNorm(values(7), values(0), 1e-5),
         throwsArgumentError,
       );
       final gate = Float32List(3);

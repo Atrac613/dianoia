@@ -613,6 +613,94 @@ static void vision_parallel(int64_t threads, int64_t tasks, VisionChunk fn, cons
 }
 
 typedef struct {
+  const float *x, *weight;
+  float* out;
+  int64_t n, width;
+  double eps;
+} VisionNorm;
+
+static void vision_norm_chunk(const void* job, int64_t chunk, int64_t chunks) {
+  const VisionNorm* p = (const VisionNorm*)job;
+  const int64_t end = p->n * (chunk + 1) / chunks;
+  for (int64_t i = p->n * chunk / chunks; i < end; i++) {
+    const float* x = p->x + i * p->width;
+    float* out = p->out + i * p->width;
+    // Match ops.dart: accumulate in double, then round before weighting.
+    double sum = 0.0;
+    for (int64_t j = 0; j < p->width; j++) sum += (double)x[j] * x[j];
+    const double scale = 1.0 / sqrt(sum / (double)p->width + p->eps);
+    for (int64_t j = 0; j < p->width; j++) {
+      out[j] = (float)(x[j] * scale) * p->weight[j];
+    }
+  }
+}
+
+LAB_EXPORT void lab_vision_rms_norm(const float* x, const float* weight, float* out,
+                                    int64_t n, int64_t width, double eps, int64_t threads) {
+  const VisionNorm job = {x, weight, out, n, width, eps};
+  vision_parallel(threads, n, vision_norm_chunk, &job);
+}
+
+// Keep the four lanes and separate multiply/add of matmul.dart's gemm.
+#ifdef LAB_NEON
+typedef float32x4_t PatchVec;
+static inline PatchVec patch_load(const float* p) { return vld1q_f32(p); }
+static inline PatchVec patch_add(PatchVec sum, PatchVec w, PatchVec x) {
+  return vaddq_f32(sum, vmulq_f32(w, x));
+}
+#else
+typedef __m128 PatchVec;
+static inline PatchVec patch_load(const float* p) { return _mm_loadu_ps(p); }
+static inline PatchVec patch_add(PatchVec sum, PatchVec w, PatchVec x) {
+  return _mm_add_ps(sum, _mm_mul_ps(w, x));
+}
+#endif
+
+typedef struct {
+  const float *x, *weight;
+  float* out;
+  int64_t blocks, rows, cols;
+} VisionPatch;
+
+static void vision_patch_chunk(const void* job, int64_t chunk, int64_t chunks) {
+  const VisionPatch* p = (const VisionPatch*)job;
+  const int64_t rows = p->rows, cols = p->cols;
+  const int64_t end = p->blocks * (chunk + 1) / chunks;
+  for (int64_t block = p->blocks * chunk / chunks; block < end; block++) {
+    const int64_t t = 4 * block;
+    for (int64_t r = 0; r < rows; r += 2) {
+      PatchVec sums[2][4] = {0};
+      for (int64_t j = 0; j < cols; j += 4) {
+        const PatchVec a = patch_load(p->weight + r * cols + j);
+        const PatchVec b = patch_load(p->weight + (r + 1) * cols + j);
+        for (int i = 0; i < 4; i++) {
+          const PatchVec x = patch_load(p->x + (t + i) * cols + j);
+          sums[0][i] = patch_add(sums[0][i], a, x);
+          sums[1][i] = patch_add(sums[1][i], b, x);
+        }
+      }
+      for (int i = 0; i < 4; i++) {
+        p->out[(t + i) * rows + r] = lane_sum(sums[0][i]);
+        p->out[(t + i) * rows + r + 1] = lane_sum(sums[1][i]);
+      }
+    }
+  }
+}
+
+LAB_EXPORT void lab_vision_patch(const float* x, const float* weight, float* out,
+                                 int64_t n, int64_t rows, int64_t cols, int64_t threads) {
+  const int64_t blocks = rows % 2 == 0 ? n / 4 : 0;
+  if (blocks > 0) {
+    const VisionPatch job = {x, weight, out, blocks, rows, cols};
+    vision_parallel(threads, blocks, vision_patch_chunk, &job);
+  }
+  // Dart gemm uses gemv's eight accumulators for the tail and all odd-row products.
+  for (int64_t t = 4 * blocks; t < n; t++) {
+    gemv_rows(weight, x + t * cols, out + t * rows, 0, rows, cols);
+  }
+}
+
+typedef struct {
   float* gate;
   const float* up;
   int64_t count;

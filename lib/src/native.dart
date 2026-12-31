@@ -905,6 +905,94 @@ Float32List nativeVisionConv(
   return out;
 }
 
+@Native<
+  Void Function(
+    Pointer<Float>,
+    Pointer<Float>,
+    Pointer<Float>,
+    Int64,
+    Int64,
+    Double,
+    Int64,
+  )
+>(symbol: 'lab_vision_rms_norm', isLeaf: true)
+external void _visionRmsNorm(
+  Pointer<Float> x,
+  Pointer<Float> weight,
+  Pointer<Float> out,
+  int n,
+  int width,
+  double eps,
+  int threads,
+);
+
+/// Normalizes each row independently, including per-head query and key rows.
+Float32List nativeVisionRmsNorm(Float32List x, Float32List weight, double eps) {
+  final width = weight.length;
+  if (width == 0 || x.isEmpty || x.length % width != 0) {
+    throw ArgumentError('vision RMSNorm: bad shapes');
+  }
+  final out = Float32List(x.length);
+  _visionRmsNorm(
+    x.address,
+    weight.address,
+    out.address,
+    x.length ~/ width,
+    width,
+    eps,
+    NativeKernels.instance.threads,
+  );
+  return out;
+}
+
+@Native<
+  Void Function(
+    Pointer<Float>,
+    Pointer<Float>,
+    Pointer<Float>,
+    Int64,
+    Int64,
+    Int64,
+    Int64,
+  )
+>(symbol: 'lab_vision_patch', isLeaf: true)
+external void _visionPatch(
+  Pointer<Float> x,
+  Pointer<Float> weight,
+  Pointer<Float> out,
+  int n,
+  int rows,
+  int cols,
+  int threads,
+);
+
+/// Projects float32 image patches, preserving the reduction order of Dart gemm.
+Float32List nativeVisionPatch(Float32List x, Float32List weight, int cols) {
+  if (cols <= 0 ||
+      cols % 4 != 0 ||
+      weight.isEmpty ||
+      x.isEmpty ||
+      weight.length % cols != 0 ||
+      x.length % cols != 0) {
+    throw ArgumentError('vision patch projection: bad shapes');
+  }
+  final n = x.length ~/ cols, rows = weight.length ~/ cols;
+  if (n > 0x7fffffffffffffff ~/ rows) {
+    throw ArgumentError('vision patch projection: output size overflow');
+  }
+  final out = Float32List(n * rows);
+  _visionPatch(
+    x.address,
+    weight.address,
+    out.address,
+    n,
+    rows,
+    cols,
+    NativeKernels.instance.threads,
+  );
+  return out;
+}
+
 /// Process-wide settings of the native kernels.
 final class NativeKernels {
   NativeKernels._(
@@ -914,6 +1002,7 @@ final class NativeKernels {
     this.splits,
     this.halves,
     this.visionOps,
+    this.visionPatchNorm,
   );
 
   static NativeKernels? _instance;
@@ -958,6 +1047,7 @@ final class NativeKernels {
       splits,
       halves,
       visionOps,
+      supports('lab_vision_patch') && supports('lab_vision_rms_norm'),
     );
   }
 
@@ -1012,6 +1102,9 @@ final class NativeKernels {
 
   /// Older external libraries lack the vision convolution and SiLU kernels.
   final bool visionOps;
+
+  /// Patch projection and batched RMSNorm were added after [visionOps].
+  final bool visionPatchNorm;
 
   // Input-quantization scratch, grown on demand.
   Pointer<Int8> _xq = nullptr;
