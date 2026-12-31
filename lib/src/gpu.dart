@@ -1751,10 +1751,22 @@ final class GpuLinear {
   /// ys[t * rows + r] = (W xs[t])[r] for t < n, W the matrix [upload]ed
   /// as [name] and xs [n, cols].
   void apply(String name, Float32List xs, Float32List ys, int n) {
+    _product(name, xs, n, ys);
+  }
+
+  /// Returns a borrowed output, valid only until the next product or disposal.
+  /// Consume synchronously, including as the next input. Use [apply] if the
+  /// result must survive another product, an await or a yield.
+  Float32List applyView(String name, Float32List xs, int n) =>
+      _product(name, xs, n, null);
+
+  Float32List _product(String name, Float32List xs, int n, Float32List? ys) {
     _checkOpen();
     final w =
         _matrices[name] ?? (throw ArgumentError('no GPU matrix named $name'));
-    if (n < 1 || xs.length < n * w.cols || ys.length < n * w.rows) {
+    if (n < 1 ||
+        xs.length < n * w.cols ||
+        (ys != null && ys.length < n * w.rows)) {
       throw ArgumentError('GPU product: bad shapes for n=$n');
     }
     final x = _input(xs, n * w.cols);
@@ -1762,7 +1774,9 @@ final class GpuLinear {
     _begin();
     w.encode(x.handle, y.handle, 0, n);
     if (_commit(1) != 1) throw StateError('GPU command buffer failed');
+    if (ys == null) return Float32List.sublistView(y.view, 0, n * w.rows);
     ys.setRange(0, n * w.rows, y.view);
+    return ys;
   }
 
   /// Runs two or three products of the same input in one command buffer.

@@ -11,6 +11,39 @@ void main() {
       for (var i = 0; i < size; i++) random.nextDouble() * 8 - 4,
     ]);
 
+    test('residual addition preserves float32 rounding and view bounds', () {
+      NativeKernels.load(null);
+      expect(NativeKernels.instance.visionAdd, isTrue);
+      for (final n in [1, 15, 16, 17, 12347]) {
+        final x = values(n + 2);
+        final y = values(n + 3);
+        final original = Float32List.fromList(y);
+        final expected = Float32List.fromList(x);
+        for (var i = 0; i < n; i++) {
+          expected[i + 1] += y[i + 2];
+        }
+        nativeVisionAdd(
+          Float32List.sublistView(x, 1, n + 1),
+          Float32List.sublistView(y, 2, n + 2),
+        );
+        expect(
+          Uint32List.sublistView(x),
+          orderedEquals(Uint32List.sublistView(expected)),
+        );
+        expect(y, orderedEquals(original));
+      }
+    });
+
+    test('residual addition rejects empty, unequal or aliased inputs', () {
+      final x = values(8);
+      expect(() => nativeVisionAdd(values(0), values(0)), throwsArgumentError);
+      expect(() => nativeVisionAdd(x, values(7)), throwsArgumentError);
+      expect(
+        () => nativeVisionAdd(x, Float32List.sublistView(x)),
+        throwsArgumentError,
+      );
+    });
+
     for (final threads in [1, 4]) {
       for (final (n, rows, cols) in [
         (1, 3, 4),

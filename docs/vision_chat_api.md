@@ -13,8 +13,10 @@ submits the feed-forward gate and up projections together, and the query,
 key and value projections together. Each group shares one input upload.
 The CPU consumes the separate GPU output buffers before the next product
 reuses them. If a group lacks a GPU matrix or scratch space, the encoder
-runs its products individually. Native CPU kernels
-run float32 patch projection, RMS normalization, spatial convolution and
+runs its products individually. Convolution inputs and residual updates read
+GPU projection outputs directly. Projections that must survive another
+product keep their own copies. Native CPU kernels run float32 residual
+addition, patch projection, RMS normalization, spatial convolution and
 the feed-forward SiLU gate on both backends. Patch widths that are not
 multiples of four use the Dart projection. Attention and the projector's
 activations also stay on the CPU. On ARM64, full attention shares key and

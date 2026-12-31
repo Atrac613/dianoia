@@ -807,6 +807,22 @@ void nativeFullAttention(
   );
 }
 
+@Native<Void Function(Pointer<Float>, Pointer<Float>, Int64)>(
+  symbol: 'lab_vision_add',
+  isLeaf: true,
+)
+external void _visionAdd(Pointer<Float> x, Pointer<Float> y, int count);
+
+/// Adds a projection into the vision residual stream in place.
+void nativeVisionAdd(Float32List x, Float32List y) {
+  if (x.isEmpty || x.length != y.length || x.buffer == y.buffer) {
+    throw ArgumentError(
+      'vision addition needs separate, equal nonempty vectors',
+    );
+  }
+  _visionAdd(x.address, y.address, x.length);
+}
+
 @Native<Void Function(Pointer<Float>, Pointer<Float>, Int64, Int64)>(
   symbol: 'lab_vision_silu',
   isLeaf: true,
@@ -1003,6 +1019,7 @@ final class NativeKernels {
     this.halves,
     this.visionOps,
     this.visionPatchNorm,
+    this.visionAdd,
   );
 
   static NativeKernels? _instance;
@@ -1048,6 +1065,7 @@ final class NativeKernels {
       halves,
       visionOps,
       supports('lab_vision_patch') && supports('lab_vision_rms_norm'),
+      supports('lab_vision_add'),
     );
   }
 
@@ -1105,6 +1123,9 @@ final class NativeKernels {
 
   /// Patch projection and batched RMSNorm were added after [visionOps].
   final bool visionPatchNorm;
+
+  /// Whether the library supports in-place vision residual addition.
+  final bool visionAdd;
 
   // Input-quantization scratch, grown on demand.
   Pointer<Int8> _xq = nullptr;

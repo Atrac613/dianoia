@@ -717,6 +717,11 @@ static void vision_gate_chunk(const void* job, int64_t chunk, int64_t chunks) {
   }
 }
 
+// Accumulate a projection directly into the float32 residual stream.
+LAB_EXPORT void lab_vision_add(float* x, const float* y, int64_t count) {
+  for (int64_t i = 0; i < count; i++) x[i] += y[i];
+}
+
 LAB_EXPORT void lab_vision_silu(float* gate, const float* up, int64_t count, int64_t threads) {
   const VisionGate job = {gate, up, count};
   vision_parallel(threads, (count + 1023) / 1024, vision_gate_chunk, &job);

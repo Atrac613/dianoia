@@ -146,6 +146,42 @@ void main() {
         expect(actual, orderedEquals(expected));
       });
 
+      test('borrowed products feed residuals without extra GPU buffers', () {
+        final live = GpuForward.liveBuffers;
+        final other = GpuLinear.start()!;
+        addTearDown(other.dispose);
+        final m = NativeQ8Matrix.quantize(values(64 * 64), 64, 64);
+        addTearDown(m.free);
+        other.upload('m', m);
+        for (final n in [1, 41, 9]) {
+          final xs = values(n * 64);
+          final copy = Float32List(xs.length);
+          other.apply('m', xs, copy, n);
+          final view = other.applyView('m', xs, n);
+          final residual = values(xs.length);
+          final expected = Float32List.fromList(residual);
+          for (var i = 0; i < expected.length; i++) {
+            expected[i] += copy[i];
+          }
+          nativeVisionAdd(residual, view);
+          expect(
+            Uint32List.sublistView(residual),
+            orderedEquals(Uint32List.sublistView(expected)),
+          );
+          final next = Float32List.fromList(other.applyView('m', view, n));
+          expect(next, orderedEquals(other.applyView('m', copy, n)));
+          expect(GpuForward.liveBuffers, live + 3);
+        }
+        expect(
+          () => other.applyView('missing', values(64), 1),
+          throwsArgumentError,
+        );
+        expect(() => other.applyView('m', values(63), 1), throwsArgumentError);
+        other.dispose();
+        expect(GpuForward.liveBuffers, live);
+        expect(() => other.applyView('m', values(64), 1), throwsStateError);
+      });
+
       test('rejects unknown matrices and short lists', () {
         final m = NativeQ4Matrix.quantize(values(32 * 32), 32, 32);
         addTearDown(m.free);

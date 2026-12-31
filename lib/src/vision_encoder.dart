@@ -271,7 +271,7 @@ final class Lfm3VisionEncoder {
           gate[j] *= up[j];
         }
       }
-      _add(x, _linear('${f}w2', gate, h, c.intermediateSize, n));
+      _add(x, _linearView('${f}w2', gate, h, c.intermediateSize, n));
       yield ('layer.$i', x);
     }
     // LayerNorm precedes merging; it normalizes each vision token alone.
@@ -316,6 +316,22 @@ final class Lfm3VisionEncoder {
       bias: true,
     );
     yield ('projected', result);
+  }
+
+  // Only for projections consumed before the next GPU product. In particular,
+  // separate gate/up or Q/K/V products must keep their own copies.
+  Float32List _linearView(
+    String name,
+    Float32List x,
+    int rows,
+    int cols,
+    int n,
+  ) {
+    final gpu = _gpu;
+    if (gpu != null && _native.containsKey('$name.weight')) {
+      return gpu.applyView('$name.weight', x, n);
+    }
+    return _linear(name, x, rows, cols, n);
   }
 
   Float32List _linear(
@@ -390,7 +406,7 @@ final class Lfm3VisionEncoder {
     final c = config.vision;
     final h = c.hiddenSize;
     final n = positions.length;
-    final bc = _linear('${p}in_proj', x, 3 * h, h, n);
+    final bc = _linearView('${p}in_proj', x, 3 * h, h, n);
     final kernel = _weights['${p}spatial_conv.weight']!;
     final k = c.convKernelSize;
     if (NativeKernels.isLoaded && NativeKernels.instance.visionOps) {
@@ -401,7 +417,7 @@ final class Lfm3VisionEncoder {
         width: gw,
         kernelSize: k,
       );
-      return _linear('${p}out_proj', mixed, h, h, n);
+      return _linearView('${p}out_proj', mixed, h, h, n);
     }
     final gated = Float32List(n * h);
     for (var t = 0; t < n; t++) {
@@ -429,7 +445,7 @@ final class Lfm3VisionEncoder {
         mixed[t * h + channel] *= bc[t * 3 * h + h + channel];
       }
     }
-    return _linear('${p}out_proj', mixed, h, h, n);
+    return _linearView('${p}out_proj', mixed, h, h, n);
   }
 
   Float32List _attention(Float32List x, String p, List<(int, int)> positions) {
@@ -471,7 +487,7 @@ final class Lfm3VisionEncoder {
         headDim: d,
         scale: scale,
       );
-      return _linear('${p}out_proj', output, h, h, n);
+      return _linearView('${p}out_proj', output, h, h, n);
     }
     // Per head, scores = K q and output = V^T p as batched matrix products
     // over all n patches; each key/value head is gathered once per group.
@@ -526,7 +542,7 @@ final class Lfm3VisionEncoder {
         }
       }
     }
-    return _linear('${p}out_proj', output, h, h, n);
+    return _linearView('${p}out_proj', output, h, h, n);
   }
 
   void _rotate(Float32List values, int heads, List<(int, int)> positions) {
@@ -559,6 +575,10 @@ final class Lfm3VisionEncoder {
 }
 
 void _add(Float32List x, Float32List y) {
+  if (NativeKernels.isLoaded && NativeKernels.instance.visionAdd) {
+    nativeVisionAdd(x, y);
+    return;
+  }
   for (var i = 0; i < x.length; i++) {
     x[i] += y[i];
   }
