@@ -641,6 +641,97 @@ LAB_EXPORT void lab_vision_rms_norm(const float* x, const float* weight, float* 
   vision_parallel(threads, n, vision_norm_chunk, &job);
 }
 
+typedef struct {
+  float* x;
+  const float* table;
+  int64_t n, heads, width;
+} VisionRope;
+
+static void vision_rope_chunk(const void* job, int64_t chunk, int64_t chunks) {
+  const VisionRope* p = (const VisionRope*)job;
+  const int64_t half = p->width / 2;
+  const int64_t end = p->n * (chunk + 1) / chunks;
+  for (int64_t t = p->n * chunk / chunks; t < end; t++) {
+    const float* cosines = p->table + t * p->width;
+    const float* sines = cosines + half;
+    for (int64_t h = 0; h < p->heads; h++) {
+      float* row = p->x + (t * p->heads + h) * p->width;
+      for (int64_t j = 0; j < half; j++) {
+        const double a = row[j], b = row[j + half];
+        const double c = cosines[j], s = sines[j];
+        row[j] = (float)(a * c - b * s);
+        row[j + half] = (float)(b * c + a * s);
+      }
+    }
+  }
+}
+
+LAB_EXPORT void lab_vision_rope(float* x, const float* table, int64_t n, int64_t heads,
+                                int64_t width, int64_t threads) {
+  const VisionRope job = {x, table, n, heads, width};
+  vision_parallel(threads, n, vision_rope_chunk, &job);
+}
+
+typedef struct {
+  const float *x, *weight, *bias;
+  float* out;
+  int64_t n, width;
+  double eps;
+} VisionLayerNorm;
+
+static void vision_layer_norm_chunk(const void* job, int64_t chunk, int64_t chunks) {
+  const VisionLayerNorm* p = (const VisionLayerNorm*)job;
+  const int64_t end = p->n * (chunk + 1) / chunks;
+  for (int64_t i = p->n * chunk / chunks; i < end; i++) {
+    const float* row = p->x + i * p->width;
+    float* out = p->out + i * p->width;
+    // Preserve the two ordered double reductions and round only at the store.
+    double mean = 0.0, variance = 0.0;
+    for (int64_t j = 0; j < p->width; j++) mean += row[j];
+    mean /= p->width;
+    for (int64_t j = 0; j < p->width; j++) {
+      const double d = row[j] - mean;
+      variance += d * d;
+    }
+    const double scale = 1.0 / sqrt(variance / p->width + p->eps);
+    for (int64_t j = 0; j < p->width; j++) {
+      out[j] = (float)((row[j] - mean) * scale * p->weight[j] + p->bias[j]);
+    }
+  }
+}
+
+LAB_EXPORT void lab_vision_layer_norm(const float* x, const float* weight, const float* bias,
+                                      float* out, int64_t n, int64_t width, double eps,
+                                      int64_t threads) {
+  const VisionLayerNorm job = {x, weight, bias, out, n, width, eps};
+  vision_parallel(threads, n, vision_layer_norm_chunk, &job);
+}
+
+typedef struct {
+  float* x;
+  int64_t count;
+} VisionGelu;
+
+static void vision_gelu_chunk(const void* job, int64_t chunk, int64_t chunks) {
+  const VisionGelu* p = (const VisionGelu*)job;
+  const int64_t end = p->count * (chunk + 1) / chunks;
+  for (int64_t i = p->count * chunk / chunks; i < end; i++) {
+    // Same Abramowitz-Stegun 7.1.26 approximation as vision_encoder.dart.
+    const double v = p->x[i];
+    const double x = fabs(v / 1.4142135623730951);
+    const double t = 1.0 / (1.0 + 0.3275911 * x);
+    const double polynomial = (((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t
+                                 - 0.284496736) * t + 0.254829592) * t);
+    const double result = 1.0 - polynomial * exp(-x * x);
+    p->x[i] = (float)(0.5 * v * (1.0 + (v < 0 ? -result : result)));
+  }
+}
+
+LAB_EXPORT void lab_vision_gelu(float* x, int64_t count, int64_t threads) {
+  const VisionGelu job = {x, count};
+  vision_parallel(threads, (count + 1023) / 1024, vision_gelu_chunk, &job);
+}
+
 // Keep the four lanes and separate multiply/add of matmul.dart's gemm.
 #ifdef LAB_NEON
 typedef float32x4_t PatchVec;

@@ -44,7 +44,114 @@ void main() {
       );
     });
 
+    test('RoPE and projector kernels reject invalid shapes', () {
+      final x = values(16);
+      expect(() => nativeVisionRope(x, x, 8), throwsArgumentError);
+      expect(() => nativeVisionRope(x, values(0), 4), throwsArgumentError);
+      expect(() => nativeVisionRope(x, values(8), 0), throwsArgumentError);
+      expect(() => nativeVisionRope(x, values(8), 2), throwsArgumentError);
+      expect(() => nativeVisionRope(x, values(12), 4), throwsArgumentError);
+      expect(() => nativeVisionRope(x, values(8), 12), throwsArgumentError);
+      expect(
+        () => nativeVisionLayerNorm(x, values(3), values(3), 1e-5),
+        throwsArgumentError,
+      );
+      expect(
+        () => nativeVisionLayerNorm(x, values(4), values(3), 1e-5),
+        throwsArgumentError,
+      );
+      expect(() => nativeVisionGelu(values(0)), throwsArgumentError);
+    });
+
     for (final threads in [1, 4]) {
+      test('axial RoPE shares one table across heads, $threads threads', () {
+        NativeKernels.load(null, threads: threads);
+        expect(NativeKernels.instance.visionRope, isTrue);
+        for (final d in [4, 12, 64]) {
+          final table = values(17 * d);
+          final original = Float32List.fromList(table);
+          final half = d ~/ 2;
+          for (final heads in [1, 3, 8, 16]) {
+            final x = values(17 * heads * d);
+            final expected = Float32List(x.length);
+            for (var t = 0; t < 17; t++) {
+              for (var j = 0; j < half; j++) {
+                final c = table[t * d + j], s = table[t * d + half + j];
+                for (var h = 0; h < heads; h++) {
+                  final at = (t * heads + h) * d + j;
+                  final a = x[at], b = x[at + half];
+                  expected[at] = a * c - b * s;
+                  expected[at + half] = b * c + a * s;
+                }
+              }
+            }
+            nativeVisionRope(x, table, d);
+            expect(
+              Uint32List.sublistView(x),
+              orderedEquals(Uint32List.sublistView(expected)),
+            );
+            expect(table, orderedEquals(original));
+          }
+        }
+      });
+
+      test(
+        'projector LayerNorm rounds after the affine transform, $threads threads',
+        () {
+          NativeKernels.load(null, threads: threads);
+          expect(NativeKernels.instance.visionProjector, isTrue);
+          for (final width in [1, 7, 1024]) {
+            final x = values(13 * width)..fillRange(0, width, 2);
+            final w = values(width), b = values(width);
+            const eps = 1e-5;
+            final expected = Float32List(x.length);
+            for (var i = 0; i < x.length; i += width) {
+              final row = x.sublist(i, i + width);
+              final mean = row.reduce((a, b) => a + b) / width;
+              var variance = 0.0;
+              for (final value in row) {
+                variance += (value - mean) * (value - mean);
+              }
+              final scale = 1 / math.sqrt(variance / width + eps);
+              for (var j = 0; j < width; j++) {
+                expected[i + j] = (row[j] - mean) * scale * w[j] + b[j];
+              }
+            }
+            final actual = nativeVisionLayerNorm(x, w, b, eps);
+            expect(
+              Uint32List.sublistView(actual),
+              orderedEquals(Uint32List.sublistView(expected)),
+            );
+          }
+        },
+      );
+
+      test(
+        'projector GELU preserves rounding and view bounds, $threads threads',
+        () {
+          NativeKernels.load(null, threads: threads);
+          final x = values(12347)..setAll(1, [-1000, -0.0, 0, 1000]);
+          final expected = Float32List.fromList(x);
+          for (var i = 1; i < x.length - 1; i++) {
+            final v = x[i], a = v.abs() / math.sqrt2;
+            final t = 1 / (1 + 0.3275911 * a);
+            final polynomial =
+                ((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t -
+                            0.284496736) *
+                        t +
+                    0.254829592) *
+                t;
+            final erf = 1 - polynomial * math.exp(-a * a);
+            expected[i] = 0.5 * v * (1 + (v < 0 ? -erf : erf));
+          }
+          nativeVisionGelu(Float32List.sublistView(x, 1, x.length - 1));
+          expect(
+            Uint32List.sublistView(x),
+            orderedEquals(Uint32List.sublistView(expected)),
+          );
+        },
+      );
+
       for (final (n, rows, cols) in [
         (1, 3, 4),
         (3, 8, 36),

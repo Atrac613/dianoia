@@ -1009,6 +1009,102 @@ Float32List nativeVisionPatch(Float32List x, Float32List weight, int cols) {
   return out;
 }
 
+@Native<
+  Void Function(Pointer<Float>, Pointer<Float>, Int64, Int64, Int64, Int64)
+>(symbol: 'lab_vision_rope', isLeaf: true)
+external void _visionRope(
+  Pointer<Float> x,
+  Pointer<Float> table,
+  int n,
+  int heads,
+  int width,
+  int threads,
+);
+
+/// Rotates [x] in place with one row of cosines then sines per token.
+void nativeVisionRope(Float32List x, Float32List table, int headDim) {
+  if (headDim <= 0 ||
+      headDim % 4 != 0 ||
+      table.isEmpty ||
+      table.length % headDim != 0 ||
+      x.isEmpty ||
+      x.length % table.length != 0 ||
+      x.buffer == table.buffer) {
+    throw ArgumentError('vision RoPE: bad shapes or overlapping storage');
+  }
+  _visionRope(
+    x.address,
+    table.address,
+    table.length ~/ headDim,
+    x.length ~/ table.length,
+    headDim,
+    NativeKernels.instance.threads,
+  );
+}
+
+@Native<
+  Void Function(
+    Pointer<Float>,
+    Pointer<Float>,
+    Pointer<Float>,
+    Pointer<Float>,
+    Int64,
+    Int64,
+    Double,
+    Int64,
+  )
+>(symbol: 'lab_vision_layer_norm', isLeaf: true)
+external void _visionLayerNorm(
+  Pointer<Float> x,
+  Pointer<Float> weight,
+  Pointer<Float> bias,
+  Pointer<Float> out,
+  int n,
+  int width,
+  double eps,
+  int threads,
+);
+
+/// Applies the projector's affine LayerNorm before merging image patches.
+Float32List nativeVisionLayerNorm(
+  Float32List x,
+  Float32List weight,
+  Float32List bias,
+  double eps,
+) {
+  final width = weight.length;
+  if (width == 0 ||
+      bias.length != width ||
+      x.isEmpty ||
+      x.length % width != 0) {
+    throw ArgumentError('vision LayerNorm: bad shapes');
+  }
+  final out = Float32List(x.length);
+  _visionLayerNorm(
+    x.address,
+    weight.address,
+    bias.address,
+    out.address,
+    x.length ~/ width,
+    width,
+    eps,
+    NativeKernels.instance.threads,
+  );
+  return out;
+}
+
+@Native<Void Function(Pointer<Float>, Int64, Int64)>(
+  symbol: 'lab_vision_gelu',
+  isLeaf: true,
+)
+external void _visionGelu(Pointer<Float> x, int count, int threads);
+
+/// Applies the vision projector's erf-based GELU in place.
+void nativeVisionGelu(Float32List x) {
+  if (x.isEmpty) throw ArgumentError('vision GELU needs a nonempty vector');
+  _visionGelu(x.address, x.length, NativeKernels.instance.threads);
+}
+
 /// Process-wide settings of the native kernels.
 final class NativeKernels {
   NativeKernels._(
@@ -1020,6 +1116,8 @@ final class NativeKernels {
     this.visionOps,
     this.visionPatchNorm,
     this.visionAdd,
+    this.visionRope,
+    this.visionProjector,
   );
 
   static NativeKernels? _instance;
@@ -1066,6 +1164,8 @@ final class NativeKernels {
       visionOps,
       supports('lab_vision_patch') && supports('lab_vision_rms_norm'),
       supports('lab_vision_add'),
+      supports('lab_vision_rope'),
+      supports('lab_vision_layer_norm') && supports('lab_vision_gelu'),
     );
   }
 
@@ -1126,6 +1226,12 @@ final class NativeKernels {
 
   /// Whether the library supports in-place vision residual addition.
   final bool visionAdd;
+
+  /// Whether the library can rotate vision queries and keys in place.
+  final bool visionRope;
+
+  /// Whether the library includes both projector LayerNorm and GELU.
+  final bool visionProjector;
 
   // Input-quantization scratch, grown on demand.
   Pointer<Int8> _xq = nullptr;

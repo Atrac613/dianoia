@@ -246,12 +246,14 @@ final class Lfm3VisionEncoder {
     var x = _linear('${_v}patchifier', image.pixelValues, h, image.patchDim, n);
     x = _norm(x, '${_v}embedding_norm.weight', h, c.normEps);
     yield ('embedding', x);
+    // Lazy and local to this image, including when encoding is interleaved.
+    late final rope = _ropeTable(positions, math.max(gh, gw));
     for (var i = 0; i < c.numLayers; i++) {
       final prefix = '${_v}layers.$i.';
       final normed = _norm(x, '${prefix}operator_norm.weight', h, c.normEps);
       final mixed = c.layerTypes[i] == VisionLayerType.conv
           ? _conv(normed, '${prefix}conv.', positions, rasterToToken, gh, gw)
-          : _attention(normed, '${prefix}self_attn.', positions);
+          : _attention(normed, '${prefix}self_attn.', rope);
       _add(x, mixed);
       final f = '${prefix}feed_forward.';
       final a = _norm(x, '${prefix}ffn_norm.weight', h, c.normEps);
@@ -275,9 +277,41 @@ final class Lfm3VisionEncoder {
       yield ('layer.$i', x);
     }
     // LayerNorm precedes merging; it normalizes each vision token alone.
-    final normalized = Float32List(x.length);
+    final normalized = _projectorNorm(x, n, h);
+    final projected = _linear(
+      '${_p}linear_1',
+      normalized,
+      config.projectorHiddenSize,
+      config.projectorInputSize,
+      image.imageTokens,
+      bias: true,
+    );
+    if (NativeKernels.isLoaded && NativeKernels.instance.visionProjector) {
+      nativeVisionGelu(projected);
+    } else {
+      for (var i = 0; i < projected.length; i++) {
+        final value = projected[i];
+        projected[i] = 0.5 * value * (1 + _erf(value / math.sqrt2));
+      }
+    }
+    final result = _linear(
+      '${_p}linear_2',
+      projected,
+      config.text.hiddenSize,
+      config.projectorHiddenSize,
+      image.imageTokens,
+      bias: true,
+    );
+    yield ('projected', result);
+  }
+
+  Float32List _projectorNorm(Float32List x, int n, int h) {
     final normW = _weights['${_p}layer_norm.weight']!;
     final normB = _weights['${_p}layer_norm.bias']!;
+    if (NativeKernels.isLoaded && NativeKernels.instance.visionProjector) {
+      return nativeVisionLayerNorm(x, normW, normB, config.projectorNormEps);
+    }
+    final normalized = Float32List(x.length);
     for (var t = 0; t < n; t++) {
       var mean = 0.0;
       for (var j = 0; j < h; j++) {
@@ -295,27 +329,7 @@ final class Lfm3VisionEncoder {
             (x[t * h + j] - mean) * scale * normW[j] + normB[j];
       }
     }
-    final projected = _linear(
-      '${_p}linear_1',
-      normalized,
-      config.projectorHiddenSize,
-      config.projectorInputSize,
-      image.imageTokens,
-      bias: true,
-    );
-    for (var i = 0; i < projected.length; i++) {
-      final value = projected[i];
-      projected[i] = 0.5 * value * (1 + _erf(value / math.sqrt2));
-    }
-    final result = _linear(
-      '${_p}linear_2',
-      projected,
-      config.text.hiddenSize,
-      config.projectorHiddenSize,
-      image.imageTokens,
-      bias: true,
-    );
-    yield ('projected', result);
+    return normalized;
   }
 
   // Only for projections consumed before the next GPU product. In particular,
@@ -448,12 +462,12 @@ final class Lfm3VisionEncoder {
     return _linearView('${p}out_proj', mixed, h, h, n);
   }
 
-  Float32List _attention(Float32List x, String p, List<(int, int)> positions) {
+  Float32List _attention(Float32List x, String p, Float32List rope) {
     final c = config.vision;
     final h = c.hiddenSize;
     final d = c.headDim;
     final kv = c.numKvHeads * d;
-    final n = positions.length;
+    final n = x.length ~/ h;
     final qkv = _gpu?.tryApplyGroup(
       ['${p}q_proj.weight', '${p}k_proj.weight', '${p}v_proj.weight'],
       x,
@@ -464,8 +478,8 @@ final class Lfm3VisionEncoder {
     final v = qkv?[2] ?? _linear('${p}v_proj', x, kv, h, n);
     q = _norm(q, '${p}q_layernorm.weight', d, c.normEps);
     k = _norm(k, '${p}k_layernorm.weight', d, c.normEps);
-    _rotate(q, c.numHeads, positions);
-    _rotate(k, c.numKvHeads, positions);
+    _rotate(q, c.numHeads, rope);
+    _rotate(k, c.numKvHeads, rope);
     final scale = 1 / math.sqrt(d);
     // With the native kernels (and their attention on), C computes the same
     // softmax attention over all n patches on every native thread; its sums
@@ -545,26 +559,53 @@ final class Lfm3VisionEncoder {
     return _linearView('${p}out_proj', output, h, h, n);
   }
 
-  void _rotate(Float32List values, int heads, List<(int, int)> positions) {
+  // One row per token in merge order: cos(y), cos(x), sin(y), sin(x).
+  Float32List _ropeTable(List<(int, int)> positions, int extent) {
     final d = config.vision.headDim;
     final half = d ~/ 2;
     final quarter = d ~/ 4;
-    final f32 = Float32List(3);
+    final f32 = Float32List(1);
     final frequencies = Float32List(quarter);
     for (var j = 0; j < quarter; j++) {
       f32[0] = 2 * j / half;
       f32[0] = math.pow(config.vision.ropeTheta, f32[0]).toDouble();
       frequencies[j] = 1 / f32[0];
     }
+    // Both axes use the same frequencies. Keep the original float32
+    // rounding of the angle and of both trigonometric results.
+    final axis = Float32List(extent * half);
+    for (var i = 0; i < extent; i++) {
+      for (var j = 0; j < quarter; j++) {
+        f32[0] = frequencies[j] * i;
+        axis[i * half + j] = math.cos(f32[0]);
+        axis[i * half + quarter + j] = math.sin(f32[0]);
+      }
+    }
+    final table = Float32List(positions.length * d);
     for (var t = 0; t < positions.length; t++) {
-      for (var j = 0; j < half; j++) {
-        final axis = j < quarter ? positions[t].$1 : positions[t].$2;
-        f32[0] = frequencies[j % quarter] * axis;
-        f32[1] = math.cos(f32[0]);
-        f32[2] = math.sin(f32[0]);
-        final cos = f32[1], sin = f32[2];
-        for (var head = 0; head < heads; head++) {
-          final at = (t * heads + head) * d + j;
+      final (y, x) = positions[t];
+      for (var j = 0; j < quarter; j++) {
+        table[t * d + j] = axis[y * half + j];
+        table[t * d + quarter + j] = axis[x * half + j];
+        table[t * d + half + j] = axis[y * half + quarter + j];
+        table[t * d + half + quarter + j] = axis[x * half + quarter + j];
+      }
+    }
+    return table;
+  }
+
+  void _rotate(Float32List values, int heads, Float32List table) {
+    final d = config.vision.headDim;
+    if (NativeKernels.isLoaded && NativeKernels.instance.visionRope) {
+      nativeVisionRope(values, table, d);
+      return;
+    }
+    final half = d ~/ 2;
+    for (var row = 0; row < table.length; row += d) {
+      for (var head = 0; head < heads; head++) {
+        for (var j = 0; j < half; j++) {
+          final cos = table[row + j], sin = table[row + half + j];
+          final at = row * heads + head * d + j;
           final a = values[at], b = values[at + half];
           values[at] = a * cos - b * sin;
           values[at + half] = b * cos + a * sin;

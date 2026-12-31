@@ -17,9 +17,12 @@ runs its products individually. Convolution inputs and residual updates read
 GPU projection outputs directly. Projections that must survive another
 product keep their own copies. Native CPU kernels run float32 residual
 addition, patch projection, RMS normalization, spatial convolution and
-the feed-forward SiLU gate on both backends. Patch widths that are not
-multiples of four use the Dart projection. Attention and the projector's
-activations also stay on the CPU. On ARM64, full attention shares key and
+the feed-forward SiLU gate on both backends. Each image shares one axial
+RoPE table across attention layers, queries and keys. Native CPU kernels
+also rotate the heads and apply the projector's LayerNorm and erf-based
+GELU. Older external libraries use Dart for missing operations. Patch widths
+that are not multiples of four use the Dart projection. Attention stays
+on the CPU. On ARM64, full attention shares key and
 value loads across four queries when the token count is divisible by four
 and the head dimension by 16. Other shapes use one query at a time.
 Public-API OCR and follow-up tests have run on macOS
