@@ -69,6 +69,83 @@ void main() {
         }
       });
 
+      test('grouped products match individual dispatches bit for bit', () {
+        final live = GpuForward.liveBuffers;
+        final group = GpuLinear.start()!;
+        addTearDown(group.dispose);
+        final q = NativeQ8Matrix.quantize(values(64 * 64), 64, 64);
+        final k = NativeQ4Matrix.quantize(values(32 * 64), 32, 64);
+        final v = NativeQ8Matrix.quantize(values(32 * 64), 32, 64);
+        addTearDown(q.free);
+        addTearDown(k.free);
+        addTearDown(v.free);
+        group
+          ..upload('q', q)
+          ..upload('k', k)
+          ..upload('v', v);
+        for (final n in [1, 41, 9]) {
+          final xs = values(n * 64);
+          final names = ['q', 'k', 'v'];
+          final expected = [
+            Float32List(n * 64),
+            Float32List(n * 32),
+            Float32List(n * 32),
+          ];
+          for (var i = 0; i < names.length; i++) {
+            group.apply(names[i], xs, expected[i], n);
+          }
+          final actual = group.tryApplyGroup(names, xs, n)!;
+          expect(actual.length, 3);
+          for (var i = 0; i < names.length; i++) {
+            expect(
+              Uint32List.sublistView(actual[i]),
+              orderedEquals(Uint32List.sublistView(expected[i])),
+            );
+          }
+          final pair = group.tryApplyGroup(['k', 'v'], xs, n)!;
+          nativeVisionSilu(pair[0], pair[1]);
+          nativeVisionSilu(expected[1], expected[2]);
+          expect(pair[0], orderedEquals(expected[1]));
+          expect(pair[1], orderedEquals(expected[2]));
+          expect(GpuForward.liveBuffers, live + 7);
+        }
+        group.dispose();
+        expect(GpuForward.liveBuffers, live);
+        expect(
+          () => group.tryApplyGroup(['k', 'v'], values(64), 1),
+          throwsStateError,
+        );
+      });
+
+      test('copies a borrowed input before growing the output', () {
+        final group = GpuLinear.start()!;
+        addTearDown(group.dispose);
+        final a = NativeQ8Matrix.quantize(values(32 * 64), 32, 64);
+        final b = NativeQ8Matrix.quantize(values(128 * 32), 128, 32);
+        addTearDown(a.free);
+        addTearDown(b.free);
+        group
+          ..upload('a', a)
+          ..upload('b', b);
+        final xs = values(3 * 64);
+        expect(group.tryApplyGroup(['a', 'missing'], xs, 3), isNull);
+        expect(
+          () => group.tryApplyGroup(['a', 'b'], xs, 3),
+          throwsArgumentError,
+        );
+        expect(
+          () => group.tryApplyGroup(['a', 'a'], xs, 4),
+          throwsArgumentError,
+        );
+        expect(() => group.tryApplyGroup(['a'], xs, 3), throwsArgumentError);
+        final pair = group.tryApplyGroup(['a', 'a'], xs, 3)!;
+        final copy = Float32List.fromList(pair.first);
+        final actual = Float32List(3 * 128), expected = Float32List(3 * 128);
+        group.apply('b', pair.first, actual, 3);
+        group.apply('b', copy, expected, 3);
+        expect(actual, orderedEquals(expected));
+      });
+
       test('rejects unknown matrices and short lists', () {
         final m = NativeQ4Matrix.quantize(values(32 * 32), 32, 32);
         addTearDown(m.free);

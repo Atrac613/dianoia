@@ -1709,7 +1709,9 @@ final class GpuLinear {
 
   final _matrices = <String, _Matrix>{};
   final _owned = <int>[];
-  _Buffer? _x, _y;
+  // Slot zero holds the input. Each product needs a distinct output,
+  // including when a CPU kernel mutates one of them in place.
+  final _scratch = List<_Buffer?>.filled(4, null);
   bool _disposed = false;
 
   /// The names of the matrices [upload] copied in.
@@ -1755,25 +1757,81 @@ final class GpuLinear {
     if (n < 1 || xs.length < n * w.cols || ys.length < n * w.rows) {
       throw ArgumentError('GPU product: bad shapes for n=$n');
     }
-    final x = _x = _grow(_x, n * w.cols);
-    final y = _y = _grow(_y, n * w.rows);
-    x.view.setRange(0, n * w.cols, xs);
+    final x = _input(xs, n * w.cols);
+    final y = _reserve(1, n * w.rows);
     _begin();
     w.encode(x.handle, y.handle, 0, n);
     if (_commit(1) != 1) throw StateError('GPU command buffer failed');
     ys.setRange(0, n * w.rows, y.view);
   }
 
-  /// [buffer], or a larger one replacing it, of at least [floats].
-  _Buffer _grow(_Buffer? buffer, int floats) {
-    if (buffer != null && buffer.length >= floats) return buffer;
-    if (buffer != null) {
-      _owned.remove(buffer.handle);
-      _release(buffer.handle);
+  /// Runs two or three products of the same input in one command buffer.
+  /// Returns null if a matrix is not uploaded or scratch space is unavailable.
+  ///
+  /// Results are writable views of GPU storage. Consume them synchronously
+  /// before the next product or disposal. One view may serve as the input
+  /// of the next product. Never retain the views across an await or yield.
+  List<Float32List>? tryApplyGroup(List<String> names, Float32List xs, int n) {
+    _checkOpen();
+    if (names.length < 2 || names.length > 3 || n < 1) {
+      throw ArgumentError('GPU group needs two or three products and n > 0');
     }
+    final matrices = <_Matrix>[];
+    for (final name in names) {
+      final w = _matrices[name];
+      if (w == null) return null;
+      if (xs.length < n * w.cols ||
+          (matrices.isNotEmpty && w.cols != matrices.first.cols)) {
+        throw ArgumentError('GPU group: incompatible input for $name');
+      }
+      matrices.add(w);
+    }
+    final _Buffer x;
+    final outputs = <_Buffer>[];
+    try {
+      x = _input(xs, n * matrices.first.cols);
+      for (final w in matrices) {
+        outputs.add(_reserve(outputs.length + 1, n * w.rows));
+      }
+    } on StateError {
+      // Release optional storage before retrying as individual products.
+      _drop(2);
+      _drop(3);
+      return null;
+    }
+    _begin();
+    for (var i = 0; i < matrices.length; i++) {
+      matrices[i].encode(x.handle, outputs[i].handle, 0, n);
+    }
+    if (_commit(1) != 1) throw StateError('GPU command buffer failed');
+    return [
+      for (var i = 0; i < matrices.length; i++)
+        Float32List.sublistView(outputs[i].view, 0, n * matrices[i].rows),
+    ];
+  }
+
+  _Buffer _input(Float32List xs, int count) {
+    final x = _reserve(0, count);
+    // xs may be a previous output. Copy it before resizing any output.
+    x.view.setRange(0, count, xs);
+    return x;
+  }
+
+  _Buffer _reserve(int slot, int floats) {
+    final buffer = _scratch[slot];
+    if (buffer != null && buffer.length >= floats) return buffer;
+    _drop(slot);
     final grown = _Buffer(floats);
     _owned.add(grown.handle);
-    return grown;
+    return _scratch[slot] = grown;
+  }
+
+  void _drop(int slot) {
+    final buffer = _scratch[slot];
+    if (buffer == null) return;
+    _scratch[slot] = null;
+    _owned.remove(buffer.handle);
+    _release(buffer.handle);
   }
 
   void _checkOpen() {
@@ -1787,6 +1845,6 @@ final class GpuLinear {
     _owned.forEach(_release);
     _owned.clear();
     _matrices.clear();
-    _x = _y = null;
+    _scratch.fillRange(0, _scratch.length, null);
   }
 }

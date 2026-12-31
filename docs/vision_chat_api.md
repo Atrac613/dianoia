@@ -8,7 +8,12 @@ each conversation. `ChatTurn` is the same result type used by text chat.
 The language backbone can run on CPU, Metal or Vulkan where the existing engine
 supports it. `LocalVisionModel` quantizes the vision encoder's linear
 weights to Q8 or reuses cached Q8 weights on the first image. It runs their
-products on the same backend as the language model. Native CPU kernels
+products on the same backend as the language model. On the GPU, the encoder
+submits the feed-forward gate and up projections together, and the query,
+key and value projections together. Each group shares one input upload.
+The CPU consumes the separate GPU output buffers before the next product
+reuses them. If a group lacks a GPU matrix or scratch space, the encoder
+runs its products individually. Native CPU kernels
 run float32 patch projection, RMS normalization, spatial convolution and
 the feed-forward SiLU gate on both backends. Patch widths that are not
 multiples of four use the Dart projection. Attention and the projector's

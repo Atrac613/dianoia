@@ -255,8 +255,14 @@ final class Lfm3VisionEncoder {
       _add(x, mixed);
       final f = '${prefix}feed_forward.';
       final a = _norm(x, '${prefix}ffn_norm.weight', h, c.normEps);
-      final gate = _linear('${f}w1', a, c.intermediateSize, h, n);
-      final up = _linear('${f}w3', a, c.intermediateSize, h, n);
+      // Consume both GPU views before the next projection reuses them.
+      final pair = _gpu?.tryApplyGroup(
+        ['${f}w1.weight', '${f}w3.weight'],
+        a,
+        n,
+      );
+      final gate = pair?[0] ?? _linear('${f}w1', a, c.intermediateSize, h, n);
+      final up = pair?[1] ?? _linear('${f}w3', a, c.intermediateSize, h, n);
       if (NativeKernels.isLoaded && NativeKernels.instance.visionOps) {
         nativeVisionSilu(gate, up);
       } else {
@@ -432,9 +438,14 @@ final class Lfm3VisionEncoder {
     final d = c.headDim;
     final kv = c.numKvHeads * d;
     final n = positions.length;
-    var q = _linear('${p}q_proj', x, h, h, n);
-    var k = _linear('${p}k_proj', x, kv, h, n);
-    final v = _linear('${p}v_proj', x, kv, h, n);
+    final qkv = _gpu?.tryApplyGroup(
+      ['${p}q_proj.weight', '${p}k_proj.weight', '${p}v_proj.weight'],
+      x,
+      n,
+    );
+    var q = qkv?[0] ?? _linear('${p}q_proj', x, h, h, n);
+    var k = qkv?[1] ?? _linear('${p}k_proj', x, kv, h, n);
+    final v = qkv?[2] ?? _linear('${p}v_proj', x, kv, h, n);
     q = _norm(q, '${p}q_layernorm.weight', d, c.normEps);
     k = _norm(k, '${p}k_layernorm.weight', d, c.normEps);
     _rotate(q, c.numHeads, positions);
