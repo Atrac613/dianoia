@@ -1,3 +1,47 @@
+## 0.7.2
+
+- Vision bundles load faster and wait until the first image to build the
+  encoder. `LocalVisionModel.loadBundle` verifies language and vision
+  weights in parallel worker isolates while parsing the tokenizer once when
+  both copies match, and text-only turns skip encoder setup altogether.
+- Verified vision bundles cache their quantized Q8 encoder matrices in
+  `vision-q8.cache` (with 64-byte aligned values and scales and a SHA-256
+  digest covering the data, layout and verified manifest hashes) and wrap
+  the entire mapping as one GPU buffer (`GpuLinear.wrapMapped`). On an M2
+  Max with LFM3-VL-2B, GPU encoder setup drops from 236 ms to 5.6 ms (110
+  buffers to 27) and adds 0.1 MiB of physical memory instead of 204 MiB on
+  Metal; Vulkan evicts the mapped CPU pages after copying.
+- Vision attention and feed-forward blocks now run on the GPU in one
+  command buffer each (`GpuLinear.tryVisionAttention`,
+  `GpuLinear.tryVisionFfn`, on Metal and Vulkan): Q/K/V projections, head
+  RMSNorm, axial RoPE, bidirectional full attention (tiling past
+  threadgroup or shared memory limits) and output projection for attention;
+  RMSNorm, gate and up projections, SwiGLU and down projection for FFN.
+  Convolution projections and fallback paths also batch GPU projections and
+  read shared outputs directly. On an M2 Max with LFM3-VL-2B, GPU FFN
+  blocks run 4.1 times as fast at 256 tokens (5.2 ms vs 21.3 ms a layer)
+  and 3.3 times as fast at 1,024 tokens (16.2 ms vs 53.5 ms), and attention
+  layers match convolution layer time (down from 6.5 times). Vulkan shaders
+  are compiled and checked in, not yet run on a Vulkan device.
+- Native C kernels now run the vision pipeline's fixed-point bicubic RGB
+  resize (`lab_vision_resize_rgb`, bit-exact with Dart and PyTorch), patch
+  projection, RMSNorm, spatial convolution, axial RoPE rotation, residual
+  addition, projector LayerNorm and erf-based GELU, and SiLU (vectorized
+  with Accelerate's double-precision exponential on Apple platforms). On an
+  M2 Max, `prepareRgb` drops from 110 ms to 14 ms for 640x480 to 256 tokens
+  and from 397 ms to 14 ms for 4032x3024 to 256 tokens (28 times as fast).
+  On the CPU backend and fallback, attention layers share one axial RoPE
+  table per image and ARM64 full attention batches four queries per K/V
+  load when shapes allow.
+- `Lfm3AudioEncoder` reuses the native C RMSNorm, residual addition, SiLU
+  and projector LayerNorm/GELU kernels, and on `--gpu` runs grouped Q/K/V
+  projections, shared output views and fused GPU FFN blocks. On an M2 Max
+  with LFM3-Omni-2B Q4, a 30 s clip (3,000 frames, 375 tokens) encodes in
+  1.04 s on Metal vs 5.26 s on CPU (max absolute difference 1.1e-6,
+  relative L2 1.7e-6).
+- Lab: `package:dianoia/lab.dart` now exports `VisionCache` and
+  `VisionCacheMapping` (`lib/src/vision_cache.dart`).
+
 ## 0.7.1
 
 - Checking an installed model before it loads is about ten times as fast on
