@@ -914,6 +914,142 @@ LAB_EXPORT void lab_vision_conv(const float* bc, const float* kernel, const int3
   vision_parallel(threads, height * width, vision_conv_chunk, &job);
 }
 
+static inline uint8_t clamp_u8_i32(int32_t sum, int64_t precision) {
+  if (sum <= 0) return 0;
+  const uint32_t v = (uint32_t)sum >> precision;
+  return (uint8_t)(v > 255u ? 255u : v);
+}
+
+static inline uint8_t clamp_u8_i64(int64_t sum, int64_t precision) {
+  if (sum <= 0) return 0;
+  const uint64_t v = (uint64_t)sum >> precision;
+  return (uint8_t)(v > 255u ? 255u : v);
+}
+
+typedef struct {
+  const uint8_t* src;
+  uint8_t* dst;
+  const int32_t *starts, *offsets, *weights;
+  int64_t height, width, out_len, precision, half;
+  int use_i32;
+} VisionResize;
+
+static void vision_resize_h_chunk(const void* job, int64_t chunk, int64_t chunks) {
+  const VisionResize* r = (const VisionResize*)job;
+  const int64_t in_w = r->width, out_w = r->out_len, prec = r->precision;
+  const int64_t end = r->height * (chunk + 1) / chunks;
+  for (int64_t y = r->height * chunk / chunks; y < end; y++) {
+    const uint8_t* src_row = r->src + y * in_w * 3;
+    uint8_t* dst_row = r->dst + y * out_w * 3;
+    if (r->use_i32) {
+      const int32_t half = (int32_t)r->half;
+      for (int64_t x = 0; x < out_w; x++) {
+        const uint8_t* p = src_row + (int64_t)r->starts[x] * 3;
+        const int32_t* w = r->weights + r->offsets[x];
+        const int64_t count = r->offsets[x + 1] - r->offsets[x];
+        int32_t s0 = half, s1 = half, s2 = half;
+        for (int64_t k = 0; k < count; k++) {
+          const int32_t wk = w[k];
+          s0 += (int32_t)p[3 * k] * wk;
+          s1 += (int32_t)p[3 * k + 1] * wk;
+          s2 += (int32_t)p[3 * k + 2] * wk;
+        }
+        dst_row[3 * x] = clamp_u8_i32(s0, prec);
+        dst_row[3 * x + 1] = clamp_u8_i32(s1, prec);
+        dst_row[3 * x + 2] = clamp_u8_i32(s2, prec);
+      }
+    } else {
+      const int64_t half = r->half;
+      for (int64_t x = 0; x < out_w; x++) {
+        const uint8_t* p = src_row + (int64_t)r->starts[x] * 3;
+        const int32_t* w = r->weights + r->offsets[x];
+        const int64_t count = r->offsets[x + 1] - r->offsets[x];
+        int64_t s0 = half, s1 = half, s2 = half;
+        for (int64_t k = 0; k < count; k++) {
+          const int64_t wk = w[k];
+          s0 += (int64_t)p[3 * k] * wk;
+          s1 += (int64_t)p[3 * k + 1] * wk;
+          s2 += (int64_t)p[3 * k + 2] * wk;
+        }
+        dst_row[3 * x] = clamp_u8_i64(s0, prec);
+        dst_row[3 * x + 1] = clamp_u8_i64(s1, prec);
+        dst_row[3 * x + 2] = clamp_u8_i64(s2, prec);
+      }
+    }
+  }
+}
+
+static void vision_resize_v_chunk(const void* job, int64_t chunk, int64_t chunks) {
+  const VisionResize* r = (const VisionResize*)job;
+  const int64_t row_bytes = r->width * 3, prec = r->precision;
+  const int64_t end = r->out_len * (chunk + 1) / chunks;
+  enum { TILE = 256 };
+  for (int64_t y = r->out_len * chunk / chunks; y < end; y++) {
+    const int64_t start = r->starts[y];
+    const int32_t* w = r->weights + r->offsets[y];
+    const int64_t count = r->offsets[y + 1] - r->offsets[y];
+    uint8_t* dst_row = r->dst + y * row_bytes;
+    if (r->use_i32) {
+      const int32_t half = (int32_t)r->half;
+      for (int64_t base = 0; base < row_bytes; base += TILE) {
+        const int64_t len = row_bytes - base < TILE ? row_bytes - base : TILE;
+        int32_t acc[TILE];
+        for (int64_t j = 0; j < len; j++) acc[j] = half;
+        for (int64_t k = 0; k < count; k++) {
+          const uint8_t* row = r->src + (start + k) * row_bytes + base;
+          const int32_t wk = w[k];
+          for (int64_t j = 0; j < len; j++) acc[j] += (int32_t)row[j] * wk;
+        }
+        for (int64_t j = 0; j < len; j++) dst_row[base + j] = clamp_u8_i32(acc[j], prec);
+      }
+    } else {
+      const int64_t half = r->half;
+      for (int64_t base = 0; base < row_bytes; base += TILE) {
+        const int64_t len = row_bytes - base < TILE ? row_bytes - base : TILE;
+        int64_t acc[TILE];
+        for (int64_t j = 0; j < len; j++) acc[j] = half;
+        for (int64_t k = 0; k < count; k++) {
+          const uint8_t* row = r->src + (start + k) * row_bytes + base;
+          const int64_t wk = w[k];
+          for (int64_t j = 0; j < len; j++) acc[j] += (int64_t)row[j] * wk;
+        }
+        for (int64_t j = 0; j < len; j++) dst_row[base + j] = clamp_u8_i64(acc[j], prec);
+      }
+    }
+  }
+}
+
+// Separable fixed-point uint8 RGB resize matching vision_image.dart's exact
+// integer arithmetic: horizontal (vertical == 0) maps [height, width, 3] to
+// [height, out_len, 3]; vertical (vertical != 0) maps [height, width, 3] to
+// [out_len, width, 3].
+LAB_EXPORT void lab_vision_resize_rgb(const uint8_t* src, uint8_t* dst, const int32_t* starts,
+                                      const int32_t* offsets, const int32_t* weights,
+                                      int64_t height, int64_t width, int64_t out_len,
+                                      int64_t precision, int64_t vertical, int64_t threads) {
+  const int64_t half = precision > 0 ? (INT64_C(1) << (precision - 1)) : 0;
+  int use_i32 = precision >= 0 && precision <= 30 && half <= INT32_MAX;
+  for (int64_t i = 0; use_i32 && i < out_len; i++) {
+    int64_t pos_sum = half, neg_sum = half;
+    for (int64_t k = offsets[i]; k < offsets[i + 1]; k++) {
+      const int64_t wk = weights[k];
+      if (wk >= 0) {
+        pos_sum += wk * 255;
+      } else {
+        neg_sum += wk * 255;
+      }
+    }
+    if (pos_sum > INT32_MAX || neg_sum < INT32_MIN) use_i32 = 0;
+  }
+  const VisionResize job = {src,   dst,     starts,    offsets, weights,
+                            height, width,  out_len,   precision, half,    use_i32};
+  if (vertical) {
+    vision_parallel(threads, out_len, vision_resize_v_chunk, &job);
+  } else {
+    vision_parallel(threads, height, vision_resize_h_chunk, &job);
+  }
+}
+
 // ---------------------------------------------------------------- attention
 //
 // Grouped-query attention for a chunk of n tokens at positions

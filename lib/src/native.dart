@@ -1105,6 +1105,88 @@ void nativeVisionGelu(Float32List x) {
   _visionGelu(x.address, x.length, NativeKernels.instance.threads);
 }
 
+@Native<
+  Void Function(
+    Pointer<Uint8>,
+    Pointer<Uint8>,
+    Pointer<Int32>,
+    Pointer<Int32>,
+    Pointer<Int32>,
+    Int64,
+    Int64,
+    Int64,
+    Int64,
+    Int64,
+    Int64,
+  )
+>(symbol: 'lab_vision_resize_rgb', isLeaf: true)
+external void _visionResizeRgb(
+  Pointer<Uint8> src,
+  Pointer<Uint8> dst,
+  Pointer<Int32> starts,
+  Pointer<Int32> offsets,
+  Pointer<Int32> weights,
+  int height,
+  int width,
+  int outLen,
+  int precision,
+  int vertical,
+  int threads,
+);
+
+/// Runs one separable fixed-point uint8 RGB resize pass in native threads,
+/// matching the Dart reference bit for bit.
+Uint8List nativeVisionResizeRgb(
+  Uint8List src, {
+  required int height,
+  required int width,
+  required Int32List starts,
+  required Int32List offsets,
+  required Int32List weights,
+  required int precision,
+  required bool vertical,
+}) {
+  final outLen = starts.length;
+  final axisLen = vertical ? height : width;
+  if (height <= 0 ||
+      width <= 0 ||
+      outLen <= 0 ||
+      precision < 1 ||
+      precision > 30 ||
+      src.length != height * width * 3 ||
+      offsets.length != outLen + 1 ||
+      offsets[0] != 0 ||
+      offsets[outLen] != weights.length) {
+    throw ArgumentError('vision RGB resize: bad shapes');
+  }
+  for (var i = 0; i < outLen; i++) {
+    final lo = offsets[i], hi = offsets[i + 1];
+    final count = hi - lo;
+    final start = starts[i];
+    if (count < 0 ||
+        hi > weights.length ||
+        start < 0 ||
+        start + count > axisLen) {
+      throw ArgumentError('vision RGB resize: filter entry $i out of range');
+    }
+  }
+  final out = Uint8List((vertical ? outLen * width : height * outLen) * 3);
+  _visionResizeRgb(
+    src.address,
+    out.address,
+    starts.address,
+    offsets.address,
+    weights.address,
+    height,
+    width,
+    outLen,
+    precision,
+    vertical ? 1 : 0,
+    NativeKernels.instance.threads,
+  );
+  return out;
+}
+
 /// Process-wide settings of the native kernels.
 final class NativeKernels {
   NativeKernels._(
@@ -1118,6 +1200,7 @@ final class NativeKernels {
     this.visionAdd,
     this.visionRope,
     this.visionProjector,
+    this.visionResize,
   );
 
   static NativeKernels? _instance;
@@ -1166,6 +1249,7 @@ final class NativeKernels {
       supports('lab_vision_add'),
       supports('lab_vision_rope'),
       supports('lab_vision_layer_norm') && supports('lab_vision_gelu'),
+      supports('lab_vision_resize_rgb'),
     );
   }
 
@@ -1232,6 +1316,9 @@ final class NativeKernels {
 
   /// Whether the library includes both projector LayerNorm and GELU.
   final bool visionProjector;
+
+  /// Whether the library includes the separable RGB image resize kernel.
+  final bool visionResize;
 
   // Input-quantization scratch, grown on demand.
   Pointer<Int8> _xq = nullptr;

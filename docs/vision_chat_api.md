@@ -27,10 +27,10 @@ before multiplying by the up projection.
 
 Each image shares one axial
 RoPE table across attention layers, queries and keys. Native CPU kernels
-also rotate the heads on the CPU fallback path and apply the projector's
-LayerNorm and erf-based GELU. Older external libraries use Dart for missing
-operations. Patch widths that are not multiples of four use the Dart
-projection. On the CPU backend (or fallback), full attention on ARM64 shares
+also run the fixed-point bicubic RGB resize, rotate the heads on the CPU
+fallback path and apply the projector's LayerNorm and erf-based GELU. Older
+external libraries use Dart for missing operations. Patch widths that are not
+multiples of four use the Dart projection. On the CPU backend (or fallback), full attention on ARM64 shares
 key and value loads across four queries when the token count is divisible by
 four and the head dimension by 16; other shapes use one query at a time.
 Public-API OCR and follow-up tests have run on macOS

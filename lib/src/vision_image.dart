@@ -7,6 +7,8 @@ import 'dart:io';
 import 'dart:math' as math;
 import 'dart:typed_data';
 
+import 'native.dart';
+
 /// One image in the processor's flattened, spatially grouped patch layout.
 final class VisionImageInput {
   VisionImageInput._(
@@ -493,17 +495,20 @@ double _cubic(double distance) {
 }
 
 final class _Axis {
-  _Axis(int input, int output) {
+  factory _Axis(int input, int output) {
     final scale = input / output;
     final filterScale = math.max(1.0, scale);
     final support = 2 * filterScale;
+    final starts = Int32List(output);
+    final offsets = Int32List(output + 1);
     final raw = <List<double>>[];
     var maxWeight = 0.0;
+    var totalWeights = 0;
     for (var i = 0; i < output; i++) {
       final center = scale * (i + 0.5);
       final first = math.max(0, (center - support + 0.5).truncate());
       final end = math.min(input, (center + support + 0.5).truncate());
-      starts.add(first);
+      starts[i] = first;
       final row = [
         for (var j = first; j < end; j++)
           _cubic((j - center + 0.5) / filterScale),
@@ -514,57 +519,97 @@ final class _Axis {
         maxWeight = math.max(maxWeight, row[j]);
       }
       raw.add(row);
+      totalWeights += row.length;
+      offsets[i + 1] = totalWeights;
     }
     // Match PyTorch's signed 16-bit coefficient precision for uint8 resize.
+    var precision = 0;
     while (precision < 22 &&
         (0.5 + maxWeight * (1 << (precision + 1))).truncate() < (1 << 15)) {
       precision++;
     }
+    final weights = Int32List(totalWeights);
+    var at = 0;
     for (final row in raw) {
-      weights.add([
-        for (final w in row)
-          (w * (1 << precision) + (w < 0 ? -0.5 : 0.5)).truncate(),
-      ]);
+      for (final w in row) {
+        weights[at++] = (w * (1 << precision) + (w < 0 ? -0.5 : 0.5))
+            .truncate();
+      }
     }
+    return _Axis._(starts, offsets, weights, precision);
   }
-  final starts = <int>[];
-  final weights = <List<int>>[];
-  int precision = 0;
+
+  _Axis._(this.starts, this.offsets, this.weights, this.precision);
+
+  final Int32List starts;
+  final Int32List offsets;
+  final Int32List weights;
+  final int precision;
 }
 
 Uint8List _resizeRgb(Uint8List rgb, int h, int w, int outH, int outW) {
+  final native = NativeKernels.isLoaded && NativeKernels.instance.visionResize;
   var horizontal = rgb;
   if (w != outW) {
     final axis = _Axis(w, outW);
-    horizontal = Uint8List(h * outW * 3);
-    for (var y = 0; y < h; y++) {
-      for (var x = 0; x < outW; x++) {
-        for (var c = 0; c < 3; c++) {
-          var sum = 1 << (axis.precision - 1);
-          final weights = axis.weights[x];
-          for (var k = 0; k < weights.length; k++) {
-            sum += rgb[(y * w + axis.starts[x] + k) * 3 + c] * weights[k];
+    if (native) {
+      horizontal = nativeVisionResizeRgb(
+        rgb,
+        height: h,
+        width: w,
+        starts: axis.starts,
+        offsets: axis.offsets,
+        weights: axis.weights,
+        precision: axis.precision,
+        vertical: false,
+      );
+    } else {
+      horizontal = Uint8List(h * outW * 3);
+      final half = 1 << (axis.precision - 1);
+      for (var y = 0; y < h; y++) {
+        for (var x = 0; x < outW; x++) {
+          final start = axis.starts[x];
+          final lo = axis.offsets[x], hi = axis.offsets[x + 1];
+          for (var c = 0; c < 3; c++) {
+            var sum = half;
+            for (var k = lo; k < hi; k++) {
+              sum += rgb[(y * w + start + k - lo) * 3 + c] * axis.weights[k];
+            }
+            horizontal[(y * outW + x) * 3 + c] = (sum >> axis.precision).clamp(
+              0,
+              255,
+            );
           }
-          horizontal[(y * outW + x) * 3 + c] = (sum >> axis.precision).clamp(
-            0,
-            255,
-          );
         }
       }
     }
   }
   if (h == outH) return horizontal;
   final axis = _Axis(h, outH);
+  if (native) {
+    return nativeVisionResizeRgb(
+      horizontal,
+      height: h,
+      width: outW,
+      starts: axis.starts,
+      offsets: axis.offsets,
+      weights: axis.weights,
+      precision: axis.precision,
+      vertical: true,
+    );
+  }
   final result = Uint8List(outH * outW * 3);
+  final half = 1 << (axis.precision - 1);
   for (var y = 0; y < outH; y++) {
+    final start = axis.starts[y];
+    final lo = axis.offsets[y], hi = axis.offsets[y + 1];
     for (var x = 0; x < outW; x++) {
       for (var c = 0; c < 3; c++) {
-        var sum = 1 << (axis.precision - 1);
-        final weights = axis.weights[y];
-        for (var k = 0; k < weights.length; k++) {
+        var sum = half;
+        for (var k = lo; k < hi; k++) {
           sum +=
-              horizontal[((axis.starts[y] + k) * outW + x) * 3 + c] *
-              weights[k];
+              horizontal[((start + k - lo) * outW + x) * 3 + c] *
+              axis.weights[k];
         }
         result[(y * outW + x) * 3 + c] = (sum >> axis.precision).clamp(0, 255);
       }

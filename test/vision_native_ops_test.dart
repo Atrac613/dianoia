@@ -1,6 +1,9 @@
+import 'dart:convert';
+import 'dart:io';
 import 'dart:math' as math;
 import 'dart:typed_data';
 
+import 'package:crypto/crypto.dart';
 import 'package:dianoia/lab.dart';
 import 'package:test/test.dart';
 
@@ -355,6 +358,150 @@ void main() {
       );
       final gate = Float32List(3);
       expect(() => nativeVisionSilu(gate, gate), throwsArgumentError);
+      expect(
+        () => nativeVisionResizeRgb(
+          Uint8List(12),
+          height: 2,
+          width: 2,
+          starts: Int32List.fromList([0]),
+          offsets: Int32List.fromList([0, 1]),
+          weights: Int32List.fromList([1]),
+          precision: 0,
+          vertical: false,
+        ),
+        throwsArgumentError,
+      );
+      expect(
+        () => nativeVisionResizeRgb(
+          Uint8List(12),
+          height: 2,
+          width: 2,
+          starts: Int32List.fromList([1]),
+          offsets: Int32List.fromList([0, 2]),
+          weights: Int32List.fromList([1, 1]),
+          precision: 1,
+          vertical: false,
+        ),
+        throwsArgumentError,
+      );
+      expect(
+        () => nativeVisionResizeRgb(
+          Uint8List(12),
+          height: 2,
+          width: 2,
+          starts: Int32List.fromList([0, 0]),
+          offsets: Int32List.fromList([0, 2, 1]),
+          weights: Int32List.fromList([1]),
+          precision: 1,
+          vertical: true,
+        ),
+        throwsArgumentError,
+      );
+    });
+
+    for (final threads in [1, 4]) {
+      test('RGB resize matches Dart fixed-point arithmetic bit for bit, '
+          '$threads threads', () {
+        NativeKernels.load(null, threads: threads);
+        expect(NativeKernels.instance.visionResize, isTrue);
+        for (final (h, w, outLen, vertical, precision, scale) in [
+          (7, 13, 5, false, 14, 1),
+          (19, 113, 11, true, 16, 1), // row_bytes = 339 > 256 tile
+          (5, 11, 23, false, 15, 1), // upscale
+          // Large weights exercise the int64 accumulator fallback.
+          (3, 4, 2, false, 24, 1 << 20),
+          (4, 5, 2, true, 24, 1 << 20),
+        ]) {
+          final src = Uint8List.fromList([
+            for (var i = 0; i < h * w * 3; i++) (i * 53 + 17) & 0xff,
+          ]);
+          final axisLen = vertical ? h : w;
+          final starts = Int32List(outLen);
+          final offsets = Int32List(outLen + 1);
+          final weightsList = <int>[];
+          for (var i = 0; i < outLen; i++) {
+            final start = i % axisLen;
+            final count = math.min(4, axisLen - start);
+            starts[i] = start;
+            for (var k = 0; k < count; k++) {
+              // Include negative weights and overshoot past 255.
+              final sign = k == 0 ? -1 : 1;
+              weightsList.add(sign * ((k + 1) * 1900 + i * 31) * scale);
+            }
+            offsets[i + 1] = weightsList.length;
+          }
+          final weights = Int32List.fromList(weightsList);
+          final actual = nativeVisionResizeRgb(
+            src,
+            height: h,
+            width: w,
+            starts: starts,
+            offsets: offsets,
+            weights: weights,
+            precision: precision,
+            vertical: vertical,
+          );
+          final outH = vertical ? outLen : h;
+          final outW = vertical ? w : outLen;
+          final expected = Uint8List(outH * outW * 3);
+          final half = 1 << (precision - 1);
+          for (var y = 0; y < outH; y++) {
+            for (var x = 0; x < outW; x++) {
+              final pos = vertical ? y : x;
+              final start = starts[pos];
+              final lo = offsets[pos], hi = offsets[pos + 1];
+              for (var c = 0; c < 3; c++) {
+                var sum = half;
+                for (var k = lo; k < hi; k++) {
+                  final idx = vertical
+                      ? ((start + k - lo) * w + x) * 3 + c
+                      : (y * w + start + k - lo) * 3 + c;
+                  sum += src[idx] * weights[k];
+                }
+                expected[(y * outW + x) * 3 + c] = (sum >> precision).clamp(
+                  0,
+                  255,
+                );
+              }
+            }
+          }
+          expect(actual, orderedEquals(expected));
+        }
+      });
+    }
+
+    test('native RGB resize reproduces every upstream image oracle hash', () {
+      NativeKernels.load(null, threads: 4);
+      expect(NativeKernels.instance.visionResize, isTrue);
+      final oracle =
+          jsonDecode(
+                File(
+                  'test/fixtures/vision/image_oracle.json',
+                ).readAsStringSync(),
+              )
+              as Map<String, Object?>;
+      for (final item in oracle['cases'] as List) {
+        final c = item as Map<String, Object?>;
+        final h = c['height'] as int, w = c['width'] as int;
+        final processor = Lfm3ImageProcessor(
+          patchSize: c['patch_size'] as int,
+          minPixels: c['min_pixels'] as int,
+          maxPixels: c['max_pixels'] as int,
+        );
+        final rgb = Uint8List.fromList([
+          for (var i = 0; i < h * w * 3; i++) (i * 37 + (i ~/ 7) * 13) % 256,
+        ]);
+        final result = processor.prepareRgb(rgb, height: h, width: w);
+        final bytes = ByteData(result.pixelValues.lengthInBytes);
+        for (var i = 0; i < result.pixelValues.length; i++) {
+          bytes.setFloat32(i * 4, result.pixelValues[i], Endian.little);
+        }
+        expect(
+          sha256.convert(bytes.buffer.asUint8List()).toString(),
+          c['sha256'],
+          reason: c['name'] as String,
+        );
+      }
     });
   }, skip: NativeKernels.isAvailable ? false : 'native kernels unavailable');
 }
