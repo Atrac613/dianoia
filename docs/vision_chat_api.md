@@ -109,9 +109,12 @@ you choose, using the pinned manifest as described below.
 
 On the first image, `loadBundle` models try to save `vision-q8.cache` in the
 bundle (about 211 MB extra for LFM3-VL 2B, outside the manifest and install
-size estimates). Subsequent loads map it on demand and check a SHA-256
+size estimates), with each matrix's quantized values and scales aligned to
+64-byte boundaries. Subsequent loads map it on demand, check a SHA-256
 digest covering the data, tensor layout and verified configuration and
-weight hashes. This detects corruption, not malicious replacement. Only
+weight hashes, and wrap the whole mapping as one GPU buffer (without copying
+on Metal, or evicting the mapped CPU pages after copying on Vulkan). This
+detects corruption, not malicious replacement. Only
 use bundles from trusted sources. A missing or invalid cache is rebuilt
 from the original weights. A read-only bundle still works. Close all models
 before deleting the cache to reclaim space. `ModelStore.remove` deletes it

@@ -1,3 +1,4 @@
+import 'dart:io';
 import 'dart:math' as math;
 import 'dart:typed_data';
 
@@ -758,6 +759,251 @@ void main() {
         expect(actual.length, expected.length);
         gpuEnc.close();
         expect(GpuForward.liveBuffers, live);
+      });
+
+      test('wrapMapped shares one GPU buffer across cached matrices', () {
+        final dir = Directory.systemTemp.createTempSync('dianoia_gpu_wrap');
+        addTearDown(() => dir.deleteSync(recursive: true));
+        final m1 = NativeQ8Matrix.quantize(values(1 * 32), 1, 32);
+        final m2 = NativeQ8Matrix.quantize(values(3 * 64), 3, 64);
+        final m3 = NativeQ8Matrix.quantize(values(64 * 64), 64, 64);
+        addTearDown(() {
+          m1.free();
+          m2.free();
+          m3.free();
+        });
+        final cache = VisionCache(dir.path, 'w', 'c');
+        cache.write({'a': m1, 'b': m2, 'c': m3});
+        final mapped = <String, NativeMatrix>{};
+        final mapping = cache.read({
+          'a': [1, 32],
+          'b': [3, 64],
+          'c': [64, 64],
+        }, mapped)!;
+        addTearDown(mapping.file.release);
+        for (final entry in mapping.entries.values) {
+          expect(entry.qsOffset % 64, 0);
+          expect(entry.scalesOffset % 64, 0);
+        }
+
+        final live = GpuForward.liveBuffers;
+        final wrapped = GpuLinear.start()!;
+        addTearDown(wrapped.dispose);
+        expect(wrapped.wrapMapped(mapping.file, mapping.entries), isTrue);
+        // All three matrices share one wrapped GPU buffer.
+        expect(GpuForward.liveBuffers, live + 1);
+
+        final uploaded = GpuLinear.start()!;
+        addTearDown(uploaded.dispose);
+        uploaded
+          ..upload('a', m1)
+          ..upload('b', m2)
+          ..upload('c', m3);
+        for (final (name, rows, cols, n) in [
+          ('a', 1, 32, 7),
+          ('b', 3, 64, 13),
+          ('c', 64, 64, 19),
+        ]) {
+          final xs = values(n * cols);
+          final actual = Float32List(n * rows);
+          final expected = Float32List(n * rows);
+          wrapped.apply(name, xs, actual, n);
+          uploaded.apply(name, xs, expected, n);
+          expect(
+            Uint32List.sublistView(actual),
+            orderedEquals(Uint32List.sublistView(expected)),
+            reason: name,
+          );
+        }
+
+        // Replacing one wrapped matrix leaves the shared buffer intact for others.
+        final replacement = NativeQ8Matrix.quantize(values(1 * 32), 1, 32);
+        addTearDown(replacement.free);
+        wrapped.upload('a', replacement);
+        final xsC = values(5 * 64);
+        final afterC = Float32List(5 * 64), expectedC = Float32List(5 * 64);
+        wrapped.apply('c', xsC, afterC, 5);
+        uploaded.apply('c', xsC, expectedC, 5);
+        expect(
+          Uint32List.sublistView(afterC),
+          orderedEquals(Uint32List.sublistView(expectedC)),
+        );
+
+        // Invalid layouts throw without allocating GPU buffers.
+        final beforeInvalid = GpuForward.liveBuffers;
+        expect(
+          () => wrapped.wrapMapped(mapping.file, {
+            'bad': (
+              format: 'q8',
+              rows: 1,
+              cols: 32,
+              qsOffset: 32,
+              scalesOffset: 64,
+            ),
+          }),
+          throwsArgumentError,
+        );
+        expect(
+          () => wrapped.wrapMapped(mapping.file, {
+            'bad': (
+              format: 'q8',
+              rows: 1,
+              cols: 32,
+              qsOffset: 0,
+              scalesOffset: mapping.file.length,
+            ),
+          }),
+          throwsArgumentError,
+        );
+        expect(
+          () => wrapped.wrapMapped(mapping.file, {
+            'bad': (
+              format: 'f32',
+              rows: 1,
+              cols: 32,
+              qsOffset: 0,
+              scalesOffset: 64,
+            ),
+          }),
+          throwsArgumentError,
+        );
+        expect(GpuForward.liveBuffers, beforeInvalid);
+
+        uploaded.dispose();
+        wrapped.dispose();
+        expect(GpuForward.liveBuffers, live);
+      });
+
+      test('vision encoder wraps cached Q8 matrices in one GPU buffer', () {
+        final dir = Directory.systemTemp.createTempSync('dianoia_vision_wrap');
+        addTearDown(() => dir.deleteSync(recursive: true));
+        final config = Lfm3VlConfig.fromJson({
+          'model_type': 'lfm3_vl',
+          'tie_word_embeddings': true,
+          'projector_bias': true,
+          'projector_hidden_act': 'gelu',
+          'image_token_id': 1,
+          'video_token_id': 4,
+          'vision_start_token_id': 2,
+          'vision_end_token_id': 3,
+          'downsample_factor': 2,
+          'projector_hidden_size': 64,
+          'projector_layer_norm_eps': 1e-5,
+          'text_config': {
+            'model_type': 'lfm3',
+            'bos_token_id': 5,
+            'eos_token_id': 6,
+            'pad_token_id': 0,
+            'hidden_size': 64,
+            'intermediate_size': 128,
+            'num_hidden_layers': 1,
+            'num_attention_heads': 4,
+            'num_key_value_heads': 2,
+            'head_dim': 16,
+            'vocab_size': 32,
+            'norm_eps': 1e-5,
+            'conv_L_cache': 3,
+            'conv_bias': false,
+            'max_position_embeddings': 256,
+            'sliding_window': 16,
+            'use_sandwich_norm': true,
+            'tie_word_embeddings': true,
+            'layer_types': ['full_attention'],
+            'rope_parameters': {
+              'full_attention': {
+                'partial_rotary_factor': 0.5,
+                'rope_theta': 1000000.0,
+                'rope_type': 'default',
+              },
+              'sliding_attention': {
+                'rope_theta': 10000.0,
+                'rope_type': 'default',
+              },
+            },
+          },
+          'vision_config': {
+            'model_type': 'lfm3_vl_vision',
+            'hidden_size': 64,
+            'intermediate_size': 128,
+            'num_hidden_layers': 2,
+            'num_attention_heads': 4,
+            'num_key_value_heads': 2,
+            'patch_size': 2,
+            'spatial_merge_size': 2,
+            'temporal_patch_size': 2,
+            'in_channels': 3,
+            'conv_kernel_size': 3,
+            'norm_eps': 1e-5,
+            'layer_types': ['conv', 'full_attention'],
+            'rope_parameters': {'rope_theta': 10000.0, 'rope_type': 'axial'},
+          },
+        });
+        final shapes = lfm3VisionTensorShapes(config);
+        final tensors = <String, (List<int>, Float32List)>{
+          for (final e in shapes.entries)
+            e.key: (
+              e.value,
+              Float32List.fromList([
+                for (var i = 0; i < e.value.fold(1, (a, b) => a * b); i++)
+                  (random.nextDouble() - 0.5) * 0.25,
+              ]),
+            ),
+        };
+        final weightsPath = '${dir.path}/model.safetensors';
+        writeSafetensorsF32(weightsPath, tensors);
+        final cache = VisionCache(dir.path, 'weights-sha', 'config-sha');
+        final processor = Lfm3ImageProcessor(
+          patchSize: 2,
+          mergeSize: 2,
+          temporalPatchSize: 2,
+          minPixels: 16,
+          maxPixels: 4096,
+        );
+        final image = processor.prepareRgb(
+          Uint8List.fromList([
+            for (var i = 0; i < 16 * 12 * 3; i++) (i * 29 + 11) & 0xff,
+          ]),
+          height: 12,
+          width: 16,
+        );
+
+        // First load quantizes and writes vision-q8.cache; uploads per matrix.
+        final live = GpuForward.liveBuffers;
+        final st1 = SafetensorsFile.open(weightsPath);
+        final first = Lfm3VisionEncoder.fromFile(
+          config,
+          st1,
+          quantize: true,
+          cache: cache,
+        );
+        st1.close();
+        expect(first.useGpu(), isTrue);
+        final uncachedBuffers = GpuForward.liveBuffers - live;
+        final expected = first.encode(image);
+        first.close();
+        expect(GpuForward.liveBuffers, live);
+
+        // Second load maps vision-q8.cache and wraps all Q8 matrices in one buffer.
+        final st2 = SafetensorsFile.open(weightsPath);
+        final second = Lfm3VisionEncoder.fromFile(
+          config,
+          st2,
+          quantize: true,
+          cache: cache,
+        );
+        st2.close();
+        expect(second.useGpu(), isTrue);
+        final cachedBuffers = GpuForward.liveBuffers - live;
+        // 14 quantized linear matrices collapsed from 14 buffers to 1.
+        expect(cachedBuffers, uncachedBuffers - 13);
+        final actual = second.encode(image);
+        expect(
+          Uint32List.sublistView(actual),
+          orderedEquals(Uint32List.sublistView(expected)),
+        );
+        second.close();
+        expect(GpuForward.liveBuffers, live);
+        expect(MappedFile.isMapped(cache.path), isFalse);
       });
 
       test('frees its buffers once and then refuses work', () {

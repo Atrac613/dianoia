@@ -1725,13 +1725,88 @@ final class GpuLinear {
   final _matrices = <String, _Matrix>{};
   final _vectors = <String, _Buffer>{};
   final _owned = <int>[];
+  // Shared buffers wrapped from a mapped file stay alive until dispose().
+  final _shared = <int>{};
   // Slot zero holds the input (and reused as attention output). Slots 1..3
   // hold distinct projection outputs. Slot 4 holds per-image RoPE tables.
   final _scratch = List<_Buffer?>.filled(5, null);
   bool _disposed = false;
 
-  /// The names of the matrices [upload] copied in.
+  /// The names of the matrices [upload] or [wrapMapped] registered.
   Iterable<String> get names => _matrices.keys;
+
+  /// Wraps a mapped weight cache [file] as one GPU buffer (zero-copy on Metal;
+  /// one copy followed by evicting the mapped pages on Vulkan) and registers
+  /// every matrix in [entries]. The caller must keep [file] mapped until
+  /// [dispose]. Returns false if the file exceeds the GPU's buffer limit or
+  /// cannot be wrapped; the caller can then fall back to [upload].
+  bool wrapMapped(
+    MappedFile file,
+    Map<
+      String,
+      ({String format, int rows, int cols, int qsOffset, int scalesOffset})
+    >
+    entries,
+  ) {
+    _checkOpen();
+    if (entries.isEmpty) return false;
+    final parsed =
+        <String, ({bool q4, int qs, int scales, int rows, int cols})>{};
+    for (final e in entries.entries) {
+      final info = e.value;
+      final q4 = switch (info.format) {
+        'q4' => true,
+        'q8' => false,
+        final f => throw ArgumentError('cannot multiply $f matrices'),
+      };
+      if (info.rows <= 0 ||
+          info.cols <= 0 ||
+          info.cols % 32 != 0 ||
+          info.qsOffset < 0 ||
+          info.scalesOffset < 0 ||
+          info.qsOffset % 64 != 0 ||
+          info.scalesOffset % 64 != 0) {
+        throw ArgumentError('GPU wrap: bad layout for ${e.key}');
+      }
+      final count = info.rows * info.cols;
+      final qsBytes = q4 ? count ~/ 2 : count;
+      final scaleBytes = q4 ? count ~/ 16 : count ~/ 8;
+      if (info.qsOffset + qsBytes > file.length ||
+          info.scalesOffset + scaleBytes > file.length) {
+        throw ArgumentError('GPU wrap: ${e.key} exceeds mapped file');
+      }
+      parsed[e.key] = (
+        q4: q4,
+        qs: info.qsOffset,
+        scales: info.scalesOffset,
+        rows: info.rows,
+        cols: info.cols,
+      );
+    }
+    if (file.length > _maxBufferLength()) return false;
+    final handle = _wrap(file.address.cast(), file.length);
+    if (handle < 0) return false;
+    _owned.add(handle);
+    _shared.add(handle);
+    for (final e in parsed.entries) {
+      final previous = _matrices[e.key];
+      if (previous != null && !_shared.contains(previous.buffer)) {
+        _owned.remove(previous.buffer);
+        _release(previous.buffer);
+      }
+      final info = e.value;
+      _matrices[e.key] = _Matrix(
+        info.q4,
+        handle,
+        info.qs,
+        info.scales,
+        info.rows,
+        info.cols,
+      );
+    }
+    if (_wrapCopies() != 0) file.evict();
+    return true;
+  }
 
   /// Copies a 1D float32 parameter vector (such as a head norm weight) into
   /// a GPU buffer under [name].
@@ -1764,7 +1839,7 @@ final class GpuLinear {
       ..setAll(0, qs)
       ..setAll(scalesAt, scales);
     final previous = _matrices[name];
-    if (previous != null) {
+    if (previous != null && !_shared.contains(previous.buffer)) {
       _owned.remove(previous.buffer);
       _release(previous.buffer);
     }
@@ -2076,6 +2151,7 @@ final class GpuLinear {
     _disposed = true;
     _owned.forEach(_release);
     _owned.clear();
+    _shared.clear();
     _matrices.clear();
     _vectors.clear();
     _scratch.fillRange(0, _scratch.length, null);

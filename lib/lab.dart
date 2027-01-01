@@ -50,6 +50,7 @@ export 'src/vision_config.dart';
 export 'src/vision_backbone.dart';
 export 'src/vision_image.dart';
 export 'src/vision_encoder.dart';
+export 'src/vision_cache.dart';
 export 'src/vision_prompt.dart';
 export 'src/vision_bundle.dart';
 export 'src/image_decode.dart';

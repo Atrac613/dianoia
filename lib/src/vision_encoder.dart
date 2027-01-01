@@ -119,10 +119,10 @@ final class Lfm3VisionEncoder {
   // All matrices share one mapping on a hit. On a miss each owns its buffer.
   static void _release(
     Map<String, NativeMatrix> matrices,
-    MappedFile? mapping,
+    VisionCacheMapping? mapping,
   ) {
     if (mapping != null) {
-      mapping.release();
+      mapping.file.release();
     } else {
       for (final matrix in matrices.values) {
         matrix.free();
@@ -130,7 +130,7 @@ final class Lfm3VisionEncoder {
     }
   }
 
-  MappedFile? _mapping;
+  VisionCacheMapping? _mapping;
   final Map<String, NativeMatrix> _native;
   bool _closed = false;
 
@@ -153,7 +153,10 @@ final class Lfm3VisionEncoder {
     final gpu = GpuLinear.start();
     if (gpu == null) return false;
     try {
+      final wrapped =
+          _mapping != null && gpu.wrapMapped(_mapping!.file, _mapping!.entries);
       for (final e in _native.entries) {
+        if (wrapped && _mapping!.entries.containsKey(e.key)) continue;
         gpu.upload(e.key, e.value);
       }
       for (final e in _weights.entries) {
