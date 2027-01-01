@@ -17,7 +17,13 @@ runs its products individually. Convolution inputs and residual updates read
 GPU projection outputs directly. Projections that must survive another
 product keep their own copies. Native CPU kernels run float32 residual
 addition, patch projection, RMS normalization, spatial convolution and
-the feed-forward SiLU gate on both backends. Each image shares one axial
+the feed-forward SiLU gate on both backends. On Apple platforms, SiLU uses
+Accelerate's double-precision vector exponential in tiles of up to 256 values.
+Tiles with extreme inputs, subnormal float32 results or values near float32
+rounding boundaries use scalar exponentials. Both paths round SiLU to float32
+before multiplying by the up projection.
+
+Each image shares one axial
 RoPE table across attention layers, queries and keys. Native CPU kernels
 also rotate the heads and apply the projector's LayerNorm and erf-based
 GELU. Older external libraries use Dart for missing operations. Patch widths

@@ -211,6 +211,40 @@ void main() {
         );
       });
 
+      test(
+        'SiLU handles tile tails and rounding boundaries, $threads threads',
+        () {
+          NativeKernels.load(null, threads: threads);
+          for (final count in [1, 255, 256, 257, 1025, 4099]) {
+            final storage = values(count + 2);
+            final gate = Float32List.sublistView(storage, 1, count + 1);
+            final up = values(count);
+            // These inputs place SiLU on opposite sides of float32 midpoints
+            // within a few dozen binary64 ULPs on Apple silicon.
+            gate[0] = 10.384642601013184;
+            gate[count - 1] = -0.8966186046600342;
+            if (count > 256) {
+              gate[255] = -0.0;
+              gate[256] = 0.29185619950294495;
+            }
+            if (count > 1024) {
+              gate.setAll(768, [-80, 80, -81, 81, -1000, 1000, 1e-39, -1e-39]);
+            }
+            final expected = Float32List.fromList(storage);
+            for (var i = 0; i < count; i++) {
+              expected[i + 1] = gate[i] / (1 + math.exp(-gate[i]));
+              expected[i + 1] *= up[i];
+            }
+            nativeVisionSilu(gate, up);
+            expect(
+              Uint32List.sublistView(storage),
+              orderedEquals(Uint32List.sublistView(expected)),
+              reason: 'count $count',
+            );
+          }
+        },
+      );
+
       for (final (height, width, h, k) in [
         (1, 1, 1, 1),
         (2, 3, 17, 5),

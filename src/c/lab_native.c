@@ -42,6 +42,7 @@
 #ifdef __APPLE__
 #include <Accelerate/Accelerate.h>
 #include <dispatch/dispatch.h>
+#include <float.h>
 #include <mach/mach.h>
 #include <sys/sysctl.h>
 #elif !defined(_WIN32)
@@ -797,15 +798,64 @@ typedef struct {
   int64_t count;
 } VisionGate;
 
-static void vision_gate_chunk(const void* job, int64_t chunk, int64_t chunks) {
-  const VisionGate* g = (const VisionGate*)job;
-  const int64_t end = g->count * (chunk + 1) / chunks;
-  for (int64_t i = g->count * chunk / chunks; i < end; i++) {
-    const double x = g->gate[i];
+static void vision_gate_scalar(float* gate, const float* up, int64_t count) {
+  for (int64_t i = 0; i < count; i++) {
+    const double x = gate[i];
     // Dart stores the SiLU in a Float32List before multiplying by up.
     const float silu = (float)(x / (1.0 + exp(-x)));
-    g->gate[i] = silu * g->up[i];
+    gate[i] = silu * up[i];
   }
+}
+
+#ifdef __APPLE__
+// For a normal float32 result, rounding discards 29 low bits of the
+// binary64 significand. Guard both sides of the halfway point because
+// vvexp and scalar exp can differ in their last bits.
+static inline int vision_gate_near_midpoint(double value) {
+  const uint64_t step = UINT64_C(1) << (DBL_MANT_DIG - FLT_MANT_DIG);
+  const uint64_t margin = 128;  // binary64 ULPs
+  uint64_t bits;
+  memcpy(&bits, &value, sizeof(bits));
+  const uint64_t tail = bits & (step - 1);
+  return (tail >= step / 2 - margin) & (tail <= step / 2 + margin);
+}
+#endif
+
+static void vision_gate_chunk(const void* job, int64_t chunk, int64_t chunks) {
+  const VisionGate* g = (const VisionGate*)job;
+  const int64_t begin = g->count * chunk / chunks;
+  const int64_t end = g->count * (chunk + 1) / chunks;
+#ifdef __APPLE__
+  // Keep scratch local to each worker and decide once per tile so the
+  // division and final float32 multiply can both be vectorized.
+  enum { TILE = 256 };
+  double input[TILE], result[TILE];
+  for (int64_t start = begin; start < end; start += TILE) {
+    const int count = end - start < TILE ? (int)(end - start) : TILE;
+    float* gate = g->gate + start;
+    const float* up = g->up + start;
+    int retry = 0;
+    for (int i = 0; i < count; i++) {
+      input[i] = -(double)gate[i];
+      retry |= !(fabs(input[i]) <= 80.0);
+    }
+    if (!retry) {
+      vvexp(result, input, &count);
+      for (int i = 0; i < count; i++) {
+        const double y = -input[i] / (1.0 + result[i]);
+        result[i] = y;
+        retry |= vision_gate_near_midpoint(y) | ((fabs(y) < FLT_MIN) & (y != 0.0));
+      }
+    }
+    if (retry) {
+      vision_gate_scalar(gate, up, count);
+    } else {
+      for (int i = 0; i < count; i++) gate[i] = (float)result[i] * up[i];
+    }
+  }
+#else
+  vision_gate_scalar(g->gate + begin, g->up + begin, end - begin);
+#endif
 }
 
 // Accumulate a projection directly into the float32 residual stream.
