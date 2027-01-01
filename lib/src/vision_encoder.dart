@@ -160,7 +160,9 @@ final class Lfm3VisionEncoder {
         gpu.upload(e.key, e.value);
       }
       for (final e in _weights.entries) {
-        if (e.key.endsWith('q_layernorm.weight') ||
+        if (e.key.endsWith('operator_norm.weight') ||
+            e.key.endsWith('spatial_conv.weight') ||
+            e.key.endsWith('q_layernorm.weight') ||
             e.key.endsWith('k_layernorm.weight') ||
             e.key.endsWith('ffn_norm.weight')) {
           gpu.uploadVector(e.key, e.value);
@@ -188,49 +190,51 @@ final class Lfm3VisionEncoder {
 
   final Lfm3VlConfig config;
   final Map<String, Float32List> _weights;
+  List<GpuVisionLayerSpec>? _gpuLayerSpecs;
   static const _v = Lfm3VlConfig.visionPrefix;
   static const _p = Lfm3VlConfig.projectorPrefix;
 
-  /// Returns [image.imageTokens, config.text.hiddenSize] projected rows,
-  /// ready for TextModel.forward's embeddingOverrides. [capture] gets owned
-  /// snapshots after embedding norm, each layer and projection.
-  Float32List encode(
-    VisionImageInput image, {
-    void Function(String stage, Float32List rows)? capture,
-  }) {
-    Float32List? result;
-    for (final (stage, rows) in _stages(image)) {
-      capture?.call(stage, Float32List.fromList(rows));
-      result = rows;
-    }
-    return result!;
-  }
+  List<GpuVisionLayerSpec> get _layerSpecs => _gpuLayerSpecs ??= [
+    for (var i = 0; i < config.vision.numLayers; i++)
+      if (config.vision.layerTypes[i] == VisionLayerType.conv)
+        GpuVisionLayerSpec.conv(
+          operatorNorm: '${_v}layers.$i.operator_norm.weight',
+          inProj: '${_v}layers.$i.conv.in_proj.weight',
+          convKernel: '${_v}layers.$i.conv.spatial_conv.weight',
+          outProj: '${_v}layers.$i.conv.out_proj.weight',
+          ffnNorm: '${_v}layers.$i.ffn_norm.weight',
+          w1: '${_v}layers.$i.feed_forward.w1.weight',
+          w3: '${_v}layers.$i.feed_forward.w3.weight',
+          w2: '${_v}layers.$i.feed_forward.w2.weight',
+          kernelSize: config.vision.convKernelSize,
+        )
+      else
+        GpuVisionLayerSpec.attention(
+          operatorNorm: '${_v}layers.$i.operator_norm.weight',
+          q: '${_v}layers.$i.self_attn.q_proj.weight',
+          k: '${_v}layers.$i.self_attn.k_proj.weight',
+          v: '${_v}layers.$i.self_attn.v_proj.weight',
+          qNorm: '${_v}layers.$i.self_attn.q_layernorm.weight',
+          kNorm: '${_v}layers.$i.self_attn.k_layernorm.weight',
+          outProj: '${_v}layers.$i.self_attn.out_proj.weight',
+          ffnNorm: '${_v}layers.$i.ffn_norm.weight',
+          w1: '${_v}layers.$i.feed_forward.w1.weight',
+          w3: '${_v}layers.$i.feed_forward.w3.weight',
+          w2: '${_v}layers.$i.feed_forward.w2.weight',
+          heads: config.vision.numHeads,
+          kvHeads: config.vision.numKvHeads,
+          headDim: config.vision.headDim,
+        ),
+  ];
 
-  /// Same arithmetic as [encode], yielding to the event loop between stages.
-  /// [checkCancelled] may throw to abort before the next stage is computed.
-  /// A stage itself is synchronous CPU work; run inference in a worker isolate
-  /// when integrating with a UI.
-  Future<Float32List> encodeAsync(
-    VisionImageInput image, {
-    void Function(String stage, Float32List rows)? capture,
-    void Function()? checkCancelled,
-    void Function(int completed, int total)? onProgress,
-  }) async {
-    await Future<void>.delayed(Duration.zero);
-    checkCancelled?.call();
-    Float32List? result;
-    var completed = 0;
-    for (final (stage, rows) in _stages(image)) {
-      capture?.call(stage, Float32List.fromList(rows));
-      result = rows;
-      onProgress?.call(++completed, config.vision.numLayers + 2);
-      await Future<void>.delayed(Duration.zero);
-      checkCancelled?.call();
-    }
-    return result!;
-  }
-
-  Iterable<(String, Float32List)> _stages(VisionImageInput image) sync* {
+  ({
+    Float32List x,
+    List<(int, int)> positions,
+    Int32List rasterToToken,
+    int gh,
+    int gw,
+  })
+  _embed(VisionImageInput image) {
     final c = config.vision;
     if (c.inChannels != 3 ||
         image.patchSize != c.patchSize ||
@@ -255,58 +259,207 @@ final class Lfm3VisionEncoder {
     }
     var x = _linear('${_v}patchifier', image.pixelValues, h, image.patchDim, n);
     x = _norm(x, '${_v}embedding_norm.weight', h, c.normEps);
-    yield ('embedding', x);
-    // Lazy and local to this image, including when encoding is interleaved.
+    return (
+      x: x,
+      positions: positions,
+      rasterToToken: rasterToToken,
+      gh: gh,
+      gw: gw,
+    );
+  }
+
+  /// Returns [image.imageTokens, config.text.hiddenSize] projected rows,
+  /// ready for TextModel.forward's embeddingOverrides. [capture] gets owned
+  /// snapshots after embedding norm, each layer and projection.
+  Float32List encode(
+    VisionImageInput image, {
+    void Function(String stage, Float32List rows)? capture,
+  }) {
+    final c = config.vision;
+    final h = c.hiddenSize;
+    final n = image.patchCount;
+    final embedded = _embed(image);
+    var x = embedded.x;
+    final positions = embedded.positions;
+    final rasterToToken = embedded.rasterToToken;
+    final gh = embedded.gh, gw = embedded.gw;
+    capture?.call('embedding', Float32List.fromList(x));
+    final hasAttn = c.layerTypes.contains(VisionLayerType.attention);
     late final rope = _ropeTable(positions, math.max(gh, gw));
-    for (var i = 0; i < c.numLayers; i++) {
-      final prefix = '${_v}layers.$i.';
-      final normed = _norm(x, '${prefix}operator_norm.weight', h, c.normEps);
-      final mixed = c.layerTypes[i] == VisionLayerType.conv
-          ? _conv(normed, '${prefix}conv.', positions, rasterToToken, gh, gw)
-          : _attention(normed, '${prefix}self_attn.', rope);
-      _add(x, mixed);
-      final f = '${prefix}feed_forward.';
-      final ffn = _gpu?.tryVisionFfn(
-        norm: '${prefix}ffn_norm.weight',
-        w1: '${f}w1.weight',
-        w3: '${f}w3.weight',
-        w2: '${f}w2.weight',
+
+    final gpu = _gpu;
+    if (capture == null && gpu != null) {
+      final out = gpu.tryVisionLayers(
         xs: x,
-        n: n,
+        rope: hasAttn ? rope : null,
+        rasterToToken: rasterToToken,
+        height: gh,
+        width: gw,
+        hiddenSize: h,
+        intermediateSize: c.intermediateSize,
         eps: c.normEps,
+        layers: _layerSpecs,
       );
-      if (ffn != null) {
-        _add(x, ffn);
-      } else {
-        final a = _norm(x, '${prefix}ffn_norm.weight', h, c.normEps);
-        // Consume both GPU views before the next projection reuses them.
-        final pair = _gpu?.tryApplyGroup(
-          ['${f}w1.weight', '${f}w3.weight'],
-          a,
-          n,
-        );
-        final gate = pair?[0] ?? _linear('${f}w1', a, c.intermediateSize, h, n);
-        final up = pair?[1] ?? _linear('${f}w3', a, c.intermediateSize, h, n);
-        if (NativeKernels.isLoaded && NativeKernels.instance.visionOps) {
-          nativeVisionSilu(gate, up);
-        } else {
-          for (var j = 0; j < gate.length; j++) {
-            gate[j] = gate[j] / (1 + math.exp(-gate[j]));
-            gate[j] *= up[j];
-          }
-        }
-        _add(x, _linearView('${f}w2', gate, h, c.intermediateSize, n));
+      if (out != null) {
+        return _projectNormalized(_projectorNorm(out, n, h), image.imageTokens);
       }
-      yield ('layer.$i', x);
     }
-    // LayerNorm precedes merging; it normalizes each vision token alone.
-    final normalized = _projectorNorm(x, n, h);
+
+    final runner = gpu?.startVisionLayers(
+      xs: x,
+      rope: hasAttn ? rope : null,
+      rasterToToken: rasterToToken,
+      height: gh,
+      width: gw,
+      hiddenSize: h,
+      intermediateSize: c.intermediateSize,
+      eps: c.normEps,
+      layers: _layerSpecs,
+    );
+    late final Float32List normalized;
+    try {
+      for (var i = 0; i < c.numLayers; i++) {
+        if (runner != null) {
+          runner.runLayer(i);
+          if (capture != null) capture('layer.$i', runner.snapshot());
+        } else {
+          _runLayer(x, i, positions, rasterToToken, gh, gw, () => rope);
+          if (capture != null) capture('layer.$i', Float32List.fromList(x));
+        }
+      }
+      normalized = _projectorNorm(runner != null ? runner.view() : x, n, h);
+    } finally {
+      runner?.close();
+    }
+    final result = _projectNormalized(normalized, image.imageTokens);
+    capture?.call('projected', Float32List.fromList(result));
+    return result;
+  }
+
+  /// Same arithmetic as [encode], yielding to the event loop between stages.
+  /// [checkCancelled] may throw to abort before the next stage is computed.
+  /// A stage itself is synchronous CPU work; run inference in a worker isolate
+  /// when integrating with a UI.
+  Future<Float32List> encodeAsync(
+    VisionImageInput image, {
+    void Function(String stage, Float32List rows)? capture,
+    void Function()? checkCancelled,
+    void Function(int completed, int total)? onProgress,
+  }) async {
+    await Future<void>.delayed(Duration.zero);
+    checkCancelled?.call();
+    final c = config.vision;
+    final h = c.hiddenSize;
+    final n = image.patchCount;
+    final total = c.numLayers + 2;
+    final embedded = _embed(image);
+    final x = embedded.x;
+    final positions = embedded.positions;
+    final rasterToToken = embedded.rasterToToken;
+    final gh = embedded.gh, gw = embedded.gw;
+    capture?.call('embedding', Float32List.fromList(x));
+    onProgress?.call(1, total);
+    await Future<void>.delayed(Duration.zero);
+    checkCancelled?.call();
+
+    final hasAttn = c.layerTypes.contains(VisionLayerType.attention);
+    late final rope = _ropeTable(positions, math.max(gh, gw));
+    final runner = _gpu?.startVisionLayers(
+      xs: x,
+      rope: hasAttn ? rope : null,
+      rasterToToken: rasterToToken,
+      height: gh,
+      width: gw,
+      hiddenSize: h,
+      intermediateSize: c.intermediateSize,
+      eps: c.normEps,
+      layers: _layerSpecs,
+    );
+    late final Float32List normalized;
+    try {
+      for (var i = 0; i < c.numLayers; i++) {
+        if (runner != null) {
+          runner.runLayer(i);
+          if (capture != null) capture('layer.$i', runner.snapshot());
+        } else {
+          _runLayer(x, i, positions, rasterToToken, gh, gw, () => rope);
+          if (capture != null) capture('layer.$i', Float32List.fromList(x));
+        }
+        onProgress?.call(i + 2, total);
+        await Future<void>.delayed(Duration.zero);
+        checkCancelled?.call();
+      }
+      normalized = _projectorNorm(runner != null ? runner.view() : x, n, h);
+    } finally {
+      runner?.close();
+    }
+    final result = _projectNormalized(normalized, image.imageTokens);
+    capture?.call('projected', Float32List.fromList(result));
+    onProgress?.call(total, total);
+    await Future<void>.delayed(Duration.zero);
+    checkCancelled?.call();
+    return result;
+  }
+
+  void _runLayer(
+    Float32List x,
+    int i,
+    List<(int, int)> positions,
+    Int32List rasterToToken,
+    int gh,
+    int gw,
+    Float32List Function() getRope,
+  ) {
+    final c = config.vision;
+    final h = c.hiddenSize;
+    final n = positions.length;
+    final prefix = '${_v}layers.$i.';
+    final normed = _norm(x, '${prefix}operator_norm.weight', h, c.normEps);
+    final mixed = c.layerTypes[i] == VisionLayerType.conv
+        ? _conv(normed, '${prefix}conv.', positions, rasterToToken, gh, gw)
+        : _attention(normed, '${prefix}self_attn.', getRope());
+    _add(x, mixed);
+    final f = '${prefix}feed_forward.';
+    final ffn = _gpu?.tryVisionFfn(
+      norm: '${prefix}ffn_norm.weight',
+      w1: '${f}w1.weight',
+      w3: '${f}w3.weight',
+      w2: '${f}w2.weight',
+      xs: x,
+      n: n,
+      eps: c.normEps,
+    );
+    if (ffn != null) {
+      _add(x, ffn);
+    } else {
+      final a = _norm(x, '${prefix}ffn_norm.weight', h, c.normEps);
+      // Consume both GPU views before the next projection reuses them.
+      final pair = _gpu?.tryApplyGroup(
+        ['${f}w1.weight', '${f}w3.weight'],
+        a,
+        n,
+      );
+      final gate = pair?[0] ?? _linear('${f}w1', a, c.intermediateSize, h, n);
+      final up = pair?[1] ?? _linear('${f}w3', a, c.intermediateSize, h, n);
+      if (NativeKernels.isLoaded && NativeKernels.instance.visionOps) {
+        nativeVisionSilu(gate, up);
+      } else {
+        for (var j = 0; j < gate.length; j++) {
+          gate[j] = gate[j] / (1 + math.exp(-gate[j]));
+          gate[j] *= up[j];
+        }
+      }
+      _add(x, _linearView('${f}w2', gate, h, c.intermediateSize, n));
+    }
+  }
+
+  Float32List _projectNormalized(Float32List normalized, int imageTokens) {
     final projected = _linear(
       '${_p}linear_1',
       normalized,
       config.projectorHiddenSize,
       config.projectorInputSize,
-      image.imageTokens,
+      imageTokens,
       bias: true,
     );
     if (NativeKernels.isLoaded && NativeKernels.instance.visionProjector) {
@@ -317,15 +470,14 @@ final class Lfm3VisionEncoder {
         projected[i] = 0.5 * value * (1 + _erf(value / math.sqrt2));
       }
     }
-    final result = _linear(
+    return _linear(
       '${_p}linear_2',
       projected,
       config.text.hiddenSize,
       config.projectorHiddenSize,
-      image.imageTokens,
+      imageTokens,
       bias: true,
     );
-    yield ('projected', result);
   }
 
   Float32List _projectorNorm(Float32List x, int n, int h) {
@@ -443,9 +595,20 @@ final class Lfm3VisionEncoder {
     final c = config.vision;
     final h = c.hiddenSize;
     final n = positions.length;
+    final k = c.convKernelSize;
+    final onGpu = _gpu?.tryVisionConv(
+      inProj: '${p}in_proj.weight',
+      kernel: '${p}spatial_conv.weight',
+      outProj: '${p}out_proj.weight',
+      xs: x,
+      rasterToToken: rasterToToken,
+      height: gh,
+      width: gw,
+      kernelSize: k,
+    );
+    if (onGpu != null) return onGpu;
     final bc = _linearView('${p}in_proj', x, 3 * h, h, n);
     final kernel = _weights['${p}spatial_conv.weight']!;
-    final k = c.convKernelSize;
     if (NativeKernels.isLoaded && NativeKernels.instance.visionOps) {
       final mixed = nativeVisionConv(
         bc,

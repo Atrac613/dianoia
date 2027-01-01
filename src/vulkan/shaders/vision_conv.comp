@@ -1,0 +1,47 @@
+#version 460
+#include "common.glsl"
+
+// 2D gated depthwise spatial convolution for LFM3-VL vision layers:
+// bc holds [n, 3 * channels] (B, C, X per token), weight holds
+// [channels, k, k], tokens maps raster position (y * width + x) to token
+// index, and out receives [n, channels].
+layout(local_size_x = 256) in;
+layout(push_constant) uniform Params {
+  Floats bc;
+  Floats weight;
+  Uints tokens;
+  Floats out_;
+  uint height;
+  uint width;
+  uint channels;
+  uint k;
+} p;
+
+void main() {
+  const uint c = gl_GlobalInvocationID.x;
+  const uint pos = gl_WorkGroupID.y;
+  const uint h = p.channels;
+  if (c >= h || pos >= p.height * p.width) return;
+  const int y = int(pos / p.width);
+  const int x = int(pos % p.width);
+  const int k = int(p.k);
+  const int half_k = k / 2;
+  const int gh = int(p.height);
+  const int gw = int(p.width);
+  const uint kw_base = c * uint(k * k);
+  precise float sum = 0.0;
+  for (int ky = 0; ky < k; ky++) {
+    const int row = y + ky - half_k;
+    if (row < 0 || row >= gh) continue;
+    for (int kx = 0; kx < k; kx++) {
+      const int col = x + kx - half_k;
+      if (col < 0 || col >= gw) continue;
+      const uint src = p.tokens.v[row * gw + col];
+      const uint base = src * 3u * h;
+      const float gated = p.bc.v[base + c] * p.bc.v[base + 2u * h + c];
+      sum += gated * p.weight.v[kw_base + uint(ky * k + kx)];
+    }
+  }
+  const uint t = p.tokens.v[pos];
+  p.out_.v[t * h + c] = sum * p.bc.v[t * 3u * h + h + c];
+}

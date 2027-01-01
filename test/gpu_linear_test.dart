@@ -1121,6 +1121,295 @@ void main() {
         }
       });
 
+      test('vision conv runs in_proj, 2D spatial conv and out_proj on GPU', () {
+        final live = GpuForward.liveBuffers;
+        final layer = GpuLinear.start()!;
+        addTearDown(layer.dispose);
+        for (final (format, gh, gw, h, k) in [
+          ('q8', 4, 4, 32, 3),
+          ('q4', 6, 4, 64, 3),
+          ('q8', 6, 8, 96, 5),
+        ]) {
+          final n = gh * gw;
+          NativeMatrix make(int rows, int cols) {
+            final w = values(rows * cols);
+            return format == 'q4'
+                ? NativeQ4Matrix.quantize(w, rows, cols)
+                : NativeQ8Matrix.quantize(w, rows, cols);
+          }
+
+          final mIn = make(3 * h, h), mOut = make(h, h);
+          addTearDown(() {
+            mIn.free();
+            mOut.free();
+          });
+          final kernel = values(h * k * k);
+          layer
+            ..upload('in', mIn)
+            ..upload('out', mOut)
+            ..uploadVector('k', kernel);
+
+          // Non-raster merge-order permutation (2x2 blocks).
+          final positions = <(int, int)>[
+            for (var by = 0; by < gh; by += 2)
+              for (var bx = 0; bx < gw; bx += 2)
+                for (var dy = 0; dy < 2; dy++)
+                  for (var dx = 0; dx < 2; dx++) (by + dy, bx + dx),
+          ];
+          final rasterToToken = Int32List(n);
+          for (var i = 0; i < n; i++) {
+            rasterToToken[positions[i].$1 * gw + positions[i].$2] = i;
+          }
+
+          final xs = values(n * h);
+          final bcCpu = Float32List(n * 3 * h);
+          mIn.apply(xs, bcCpu, n, int8Inputs: false);
+          final convCpu = nativeVisionConv(
+            bcCpu,
+            kernel,
+            rasterToToken,
+            width: gw,
+            kernelSize: k,
+          );
+          final expected = Float32List(n * h);
+          mOut.apply(convCpu, expected, n, int8Inputs: false);
+
+          final actual = layer.tryVisionConv(
+            inProj: 'in',
+            kernel: 'k',
+            outProj: 'out',
+            xs: xs,
+            rasterToToken: rasterToToken,
+            height: gh,
+            width: gw,
+            kernelSize: k,
+          )!;
+          for (var i = 0; i < expected.length; i++) {
+            expect(
+              actual[i],
+              closeTo(expected[i], 5e-4 + 5e-4 * expected[i].abs()),
+              reason: '$format ${gh}x$gw h=$h k=$k index $i',
+            );
+          }
+        }
+        expect(
+          layer.tryVisionConv(
+            inProj: 'missing',
+            kernel: 'k',
+            outProj: 'out',
+            xs: values(4 * 96),
+            rasterToToken: Int32List.fromList([0, 1, 2, 3]),
+            height: 2,
+            width: 2,
+            kernelSize: 5,
+          ),
+          isNull,
+        );
+        expect(
+          () => layer.tryVisionConv(
+            inProj: 'in',
+            kernel: 'k',
+            outProj: 'out',
+            xs: values(4 * 96),
+            rasterToToken: Int32List.fromList([0, 1, 2, 4]),
+            height: 2,
+            width: 2,
+            kernelSize: 5,
+          ),
+          throwsArgumentError,
+        );
+        layer.dispose();
+        expect(GpuForward.liveBuffers, live);
+      });
+
+      test(
+        'resident GPU vision layers match CPU, capture, encodeAsync and cancel',
+        () async {
+          final dir = Directory.systemTemp.createTempSync('dianoia-vres-');
+          addTearDown(() => dir.deleteSync(recursive: true));
+          final config = Lfm3VlConfig.fromJson({
+            'model_type': 'lfm3_vl',
+            'tie_word_embeddings': true,
+            'projector_bias': true,
+            'projector_hidden_act': 'gelu',
+            'image_token_id': 1,
+            'video_token_id': 4,
+            'vision_start_token_id': 2,
+            'vision_end_token_id': 3,
+            'downsample_factor': 2,
+            'projector_hidden_size': 64,
+            'projector_layer_norm_eps': 1e-6,
+            'text_config': {
+              'model_type': 'lfm3',
+              'bos_token_id': 5,
+              'eos_token_id': 6,
+              'pad_token_id': 0,
+              'hidden_size': 64,
+              'intermediate_size': 128,
+              'num_hidden_layers': 1,
+              'num_attention_heads': 4,
+              'num_key_value_heads': 2,
+              'head_dim': 16,
+              'vocab_size': 32,
+              'norm_eps': 1e-5,
+              'conv_L_cache': 3,
+              'conv_bias': false,
+              'max_position_embeddings': 256,
+              'sliding_window': 16,
+              'use_sandwich_norm': true,
+              'tie_word_embeddings': true,
+              'layer_types': ['full_attention'],
+              'rope_parameters': {
+                'full_attention': {
+                  'partial_rotary_factor': 0.5,
+                  'rope_theta': 1000000.0,
+                  'rope_type': 'default',
+                },
+                'sliding_attention': {
+                  'rope_theta': 10000.0,
+                  'rope_type': 'default',
+                },
+              },
+            },
+            'vision_config': {
+              'model_type': 'lfm3_vl_vision',
+              'hidden_size': 64,
+              'intermediate_size': 128,
+              'num_hidden_layers': 4,
+              'num_attention_heads': 4,
+              'num_key_value_heads': 2,
+              'patch_size': 2,
+              'spatial_merge_size': 2,
+              'temporal_patch_size': 2,
+              'in_channels': 3,
+              'conv_kernel_size': 3,
+              'norm_eps': 1e-5,
+              'layer_types': [
+                'conv',
+                'full_attention',
+                'conv',
+                'full_attention',
+              ],
+              'rope_parameters': {'rope_theta': 10000.0, 'rope_type': 'axial'},
+            },
+          });
+          final shapes = lfm3VisionTensorShapes(config);
+          final tensors = <String, (List<int>, Float32List)>{
+            for (final e in shapes.entries)
+              e.key: (
+                e.value,
+                Float32List.fromList([
+                  for (var i = 0; i < e.value.fold(1, (a, b) => a * b); i++)
+                    (random.nextDouble() - 0.5) * 0.25,
+                ]),
+              ),
+          };
+          final weightsPath = '${dir.path}/model.safetensors';
+          writeSafetensorsF32(weightsPath, tensors);
+          final processor = Lfm3ImageProcessor(
+            patchSize: 2,
+            mergeSize: 2,
+            temporalPatchSize: 2,
+            minPixels: 16,
+            maxPixels: 4096,
+          );
+          final image = processor.prepareRgb(
+            Uint8List.fromList([
+              for (var i = 0; i < 16 * 12 * 3; i++) (i * 31 + 7) & 0xff,
+            ]),
+            height: 12,
+            width: 16,
+          );
+
+          final live = GpuForward.liveBuffers;
+          final stCpu = SafetensorsFile.open(weightsPath);
+          final cpuEnc = Lfm3VisionEncoder.fromFile(
+            config,
+            stCpu,
+            quantize: true,
+          );
+          stCpu.close();
+          addTearDown(cpuEnc.close);
+
+          final stGpu = SafetensorsFile.open(weightsPath);
+          final gpuEnc = Lfm3VisionEncoder.fromFile(
+            config,
+            stGpu,
+            quantize: true,
+          );
+          stGpu.close();
+          try {
+            expect(gpuEnc.useGpu(), isTrue);
+            final cpuOut = cpuEnc.encode(image);
+            final gpuOut = gpuEnc.encode(image);
+            for (var i = 0; i < cpuOut.length; i++) {
+              expect(
+                gpuOut[i],
+                closeTo(cpuOut[i], 3e-4 + 3e-5 * cpuOut[i].abs()),
+                reason: 'index $i',
+              );
+            }
+
+            // Capture path (per-layer resident runner) matches single-CB encode bit-identically.
+            final stages = <String>[];
+            final capturedOut = gpuEnc.encode(
+              image,
+              capture: (s, rows) {
+                stages.add(s);
+                expect(rows.every((v) => v.isFinite), isTrue);
+              },
+            );
+            expect(stages, [
+              'embedding',
+              'layer.0',
+              'layer.1',
+              'layer.2',
+              'layer.3',
+              'projected',
+            ]);
+            expect(
+              Uint32List.sublistView(capturedOut),
+              orderedEquals(Uint32List.sublistView(gpuOut)),
+            );
+
+            // encodeAsync matches bit-identically and reports every stage.
+            final progress = <(int, int)>[];
+            final asyncOut = await gpuEnc.encodeAsync(
+              image,
+              onProgress: (c, t) => progress.add((c, t)),
+            );
+            expect(progress, [(1, 6), (2, 6), (3, 6), (4, 6), (5, 6), (6, 6)]);
+            expect(
+              Uint32List.sublistView(asyncOut),
+              orderedEquals(Uint32List.sublistView(gpuOut)),
+            );
+
+            // Cancellation mid-encode releases the resident session lock cleanly.
+            var cancel = false;
+            await expectLater(
+              gpuEnc.encodeAsync(
+                image,
+                onProgress: (c, t) {
+                  if (c == 3) cancel = true;
+                },
+                checkCancelled: () {
+                  if (cancel) throw StateError('cancelled');
+                },
+              ),
+              throwsStateError,
+            );
+            final afterCancel = gpuEnc.encode(image);
+            expect(
+              Uint32List.sublistView(afterCancel),
+              orderedEquals(Uint32List.sublistView(gpuOut)),
+            );
+          } finally {
+            gpuEnc.close();
+          }
+          expect(GpuForward.liveBuffers, live);
+        },
+      );
+
       test('frees its buffers once and then refuses work', () {
         final live = GpuForward.liveBuffers;
         final other = GpuLinear.start()!;

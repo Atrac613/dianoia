@@ -254,6 +254,21 @@ external void _conv(
 );
 
 @Native<
+  Void Function(Int64, Int64, Int64, Int64, Int64, Int64, Int64, Int64, Int64)
+>(symbol: 'lab_gpu_enc_vision_conv', isLeaf: true)
+external void _visionConv(
+  int bc,
+  int weight,
+  int weightOffset,
+  int tokens,
+  int out,
+  int height,
+  int width,
+  int channels,
+  int k,
+);
+
+@Native<
   Void Function(
     Int64,
     Int64,
@@ -1727,9 +1742,12 @@ final class GpuLinear {
   final _owned = <int>[];
   // Shared buffers wrapped from a mapped file stay alive until dispose().
   final _shared = <int>{};
-  // Slot zero holds the input (and reused as attention output). Slots 1..3
+  // Slot 0 holds the input (and reused as attention/FFN output). Slots 1..3
   // hold distinct projection outputs. Slot 4 holds per-image RoPE tables.
-  final _scratch = List<_Buffer?>.filled(5, null);
+  // Slot 5 holds the resident vision residual stream across layers (readback).
+  // Slot 6 holds per-image raster-to-token indices for 2D spatial conv.
+  final _scratch = List<_Buffer?>.filled(7, null);
+  bool _visionActive = false;
   bool _disposed = false;
 
   /// The names of the matrices [upload] or [wrapMapped] registered.
@@ -2118,6 +2136,453 @@ final class GpuLinear {
     return Float32List.sublistView(normBuf.view, 0, n * m2.rows);
   }
 
+  /// Runs a vision 2D gated spatial convolution block (`in_proj`,
+  /// `spatial_conv`, `out_proj`) in one command buffer.
+  ///
+  /// Returns a borrowed output view, valid until the next GPU product or
+  /// disposal, or null if a required weight is missing, the dispatch exceeds
+  /// Vulkan's guaranteed workgroup count, or scratch storage is unavailable.
+  /// Never retain the view across an await or yield.
+  Float32List? tryVisionConv({
+    required String inProj,
+    required String kernel,
+    required String outProj,
+    required Float32List xs,
+    required Int32List rasterToToken,
+    required int height,
+    required int width,
+    required int kernelSize,
+  }) {
+    _checkOpen();
+    final n = height * width;
+    if (height < 1 ||
+        width < 1 ||
+        kernelSize < 1 ||
+        kernelSize.isEven ||
+        rasterToToken.length != n) {
+      throw ArgumentError(
+        'GPU vision conv: bad grid ${height}x$width k=$kernelSize',
+      );
+    }
+    final mIn = _matrices[inProj], mOut = _matrices[outProj];
+    final wKernel = _vectors[kernel];
+    if (mIn == null || mOut == null || wKernel == null) return null;
+    final h = mIn.cols;
+    if (mIn.rows != 3 * h ||
+        mOut.cols != h ||
+        wKernel.length != h * kernelSize * kernelSize ||
+        xs.length < n * h) {
+      throw ArgumentError('GPU vision conv: incompatible tensor shapes');
+    }
+    for (var i = 0; i < n; i++) {
+      final t = rasterToToken[i];
+      if (t < 0 || t >= n) {
+        throw ArgumentError('GPU vision conv: token index $t out of range');
+      }
+    }
+    if (!(Platform.isMacOS || Platform.isIOS) && n > 65535) return null;
+    final _Buffer xBuf, bcBuf, convBuf, tokBuf;
+    try {
+      // Copy xs before growing any output slot in case xs is a borrowed view.
+      xBuf = _reserve(0, math.max(n * h, n * mOut.rows));
+      xBuf.view.setRange(0, n * h, xs);
+      bcBuf = _reserve(1, n * 3 * h);
+      convBuf = _reserve(2, n * h);
+      tokBuf = _reserve(6, n);
+      Int32List.view(
+        tokBuf.view.buffer,
+        tokBuf.view.offsetInBytes,
+        n,
+      ).setRange(0, n, rasterToToken);
+    } on StateError {
+      _drop(2);
+      _drop(6);
+      return null;
+    }
+    _begin();
+    mIn.encode(xBuf.handle, bcBuf.handle, 0, n);
+    _visionConv(
+      bcBuf.handle,
+      wKernel.handle,
+      0,
+      tokBuf.handle,
+      convBuf.handle,
+      height,
+      width,
+      h,
+      kernelSize,
+    );
+    // xBuf is no longer read after in_proj; reuse it for out_proj output.
+    mOut.encode(convBuf.handle, xBuf.handle, 0, n);
+    if (_commit(1) != 1) throw StateError('GPU command buffer failed');
+    return Float32List.sublistView(xBuf.view, 0, n * mOut.rows);
+  }
+
+  /// Runs every vision layer in [layers] with the residual stream, RoPE table
+  /// and raster-to-token table kept resident on the GPU, encoding all layers
+  /// in one command buffer.
+  ///
+  /// Returns a borrowed view of the final residual (`[height * width, h]`),
+  /// valid until the next GPU call or disposal, or null if a required weight
+  /// is missing, a resident session is already active, Vulkan workgroup limits
+  /// are exceeded, or scratch storage is unavailable.
+  Float32List? tryVisionLayers({
+    required Float32List xs,
+    required Float32List? rope,
+    required Int32List? rasterToToken,
+    required int height,
+    required int width,
+    required int hiddenSize,
+    required int intermediateSize,
+    required double eps,
+    required List<GpuVisionLayerSpec> layers,
+  }) {
+    final prepared = _prepareVisionLayers(
+      xs: xs,
+      rope: rope,
+      rasterToToken: rasterToToken,
+      height: height,
+      width: width,
+      hiddenSize: hiddenSize,
+      intermediateSize: intermediateSize,
+      eps: eps,
+      layers: layers,
+    );
+    if (prepared == null) return null;
+    _begin();
+    for (final layer in prepared.layers) {
+      _encodeVisionLayer(prepared, layer);
+    }
+    if (_commit(1) != 1) throw StateError('GPU command buffer failed');
+    return Float32List.sublistView(
+      prepared.visionX.view,
+      0,
+      prepared.n * hiddenSize,
+    );
+  }
+
+  /// Starts a GPU-resident vision pass so each layer runs in one command
+  /// buffer without copying the residual stream back to the CPU between
+  /// layers. The caller must call [GpuVisionRunner.close] in a `finally`
+  /// block, and must not call other [GpuLinear] methods until it closes.
+  ///
+  /// Returns null when weights are missing, another resident session is
+  /// active, Vulkan limits are exceeded, or scratch storage is unavailable.
+  GpuVisionRunner? startVisionLayers({
+    required Float32List xs,
+    required Float32List? rope,
+    required Int32List? rasterToToken,
+    required int height,
+    required int width,
+    required int hiddenSize,
+    required int intermediateSize,
+    required double eps,
+    required List<GpuVisionLayerSpec> layers,
+  }) {
+    final prepared = _prepareVisionLayers(
+      xs: xs,
+      rope: rope,
+      rasterToToken: rasterToToken,
+      height: height,
+      width: width,
+      hiddenSize: hiddenSize,
+      intermediateSize: intermediateSize,
+      eps: eps,
+      layers: layers,
+    );
+    if (prepared == null) return null;
+    _visionActive = true;
+    return GpuVisionRunner._(this, prepared);
+  }
+
+  _PreparedVisionLayers? _prepareVisionLayers({
+    required Float32List xs,
+    required Float32List? rope,
+    required Int32List? rasterToToken,
+    required int height,
+    required int width,
+    required int hiddenSize,
+    required int intermediateSize,
+    required double eps,
+    required List<GpuVisionLayerSpec> layers,
+  }) {
+    _checkOpen();
+    if (_visionActive || layers.isEmpty) return null;
+    final n = height * width;
+    if (height < 1 ||
+        width < 1 ||
+        hiddenSize < 32 ||
+        intermediateSize < 1 ||
+        xs.length < n * hiddenSize) {
+      throw ArgumentError('GPU vision layers: bad dimensions');
+    }
+    if (!(Platform.isMacOS || Platform.isIOS) &&
+        (n > 65535 || (n * intermediateSize + 255) ~/ 256 > 65535)) {
+      return null;
+    }
+
+    var hasConv = false;
+    var hasAttn = false;
+    var maxKvDim = 0;
+    var headDim = 0;
+    final resolved = <_ResolvedVisionLayer>[];
+    for (final spec in layers) {
+      final opNorm = _vectors[spec.operatorNorm];
+      final ffnNorm = _vectors[spec.ffnNorm];
+      final mOut = _matrices[spec.outProj];
+      final w1 = _matrices[spec.w1];
+      final w3 = _matrices[spec.w3];
+      final w2 = _matrices[spec.w2];
+      if (opNorm == null ||
+          ffnNorm == null ||
+          mOut == null ||
+          w1 == null ||
+          w3 == null ||
+          w2 == null) {
+        return null;
+      }
+      if (opNorm.length != hiddenSize ||
+          ffnNorm.length != hiddenSize ||
+          mOut.rows != hiddenSize ||
+          mOut.cols != hiddenSize ||
+          w1.rows != intermediateSize ||
+          w1.cols != hiddenSize ||
+          w3.rows != intermediateSize ||
+          w3.cols != hiddenSize ||
+          w2.rows != hiddenSize ||
+          w2.cols != intermediateSize) {
+        throw ArgumentError('GPU vision layers: incompatible shared shapes');
+      }
+      if (spec.isConv) {
+        hasConv = true;
+        final mIn = _matrices[spec.inProj!];
+        final wKernel = _vectors[spec.convKernel!];
+        if (mIn == null || wKernel == null) return null;
+        final k = spec.kernelSize;
+        if (k < 1 ||
+            k.isEven ||
+            mIn.rows != 3 * hiddenSize ||
+            mIn.cols != hiddenSize ||
+            wKernel.length != hiddenSize * k * k) {
+          throw ArgumentError('GPU vision layers: incompatible conv shapes');
+        }
+        resolved.add(
+          _ResolvedVisionLayer.conv(
+            opNorm: opNorm,
+            inProj: mIn,
+            convKernel: wKernel,
+            kernelSize: k,
+            outProj: mOut,
+            ffnNorm: ffnNorm,
+            w1: w1,
+            w3: w3,
+            w2: w2,
+          ),
+        );
+      } else {
+        hasAttn = true;
+        final d = spec.headDim;
+        if (spec.heads <= 0 ||
+            spec.kvHeads <= 0 ||
+            spec.heads % spec.kvHeads != 0 ||
+            d <= 0 ||
+            d % 4 != 0 ||
+            d > 512 ||
+            spec.heads * d != hiddenSize) {
+          return null;
+        }
+        final mq = _matrices[spec.q!];
+        final mk = _matrices[spec.k!];
+        final mv = _matrices[spec.v!];
+        final qNorm = _vectors[spec.qNorm!];
+        final kNorm = _vectors[spec.kNorm!];
+        if (mq == null ||
+            mk == null ||
+            mv == null ||
+            qNorm == null ||
+            kNorm == null) {
+          return null;
+        }
+        final kvDim = spec.kvHeads * d;
+        if (mq.rows != hiddenSize ||
+            mq.cols != hiddenSize ||
+            mk.rows != kvDim ||
+            mk.cols != hiddenSize ||
+            mv.rows != kvDim ||
+            mv.cols != hiddenSize ||
+            qNorm.length != d ||
+            kNorm.length != d) {
+          throw ArgumentError('GPU vision layers: incompatible attn shapes');
+        }
+        if (headDim == 0) {
+          headDim = d;
+        } else if (headDim != d) {
+          return null;
+        }
+        if (kvDim > maxKvDim) maxKvDim = kvDim;
+        resolved.add(
+          _ResolvedVisionLayer.attention(
+            opNorm: opNorm,
+            q: mq,
+            k: mk,
+            v: mv,
+            qNorm: qNorm,
+            kNorm: kNorm,
+            heads: spec.heads,
+            kvHeads: spec.kvHeads,
+            headDim: d,
+            outProj: mOut,
+            ffnNorm: ffnNorm,
+            w1: w1,
+            w3: w3,
+            w2: w2,
+          ),
+        );
+      }
+    }
+
+    if (hasConv) {
+      if (rasterToToken == null || rasterToToken.length != n) {
+        throw ArgumentError('GPU vision layers: bad rasterToToken length');
+      }
+      for (var i = 0; i < n; i++) {
+        final t = rasterToToken[i];
+        if (t < 0 || t >= n) {
+          throw ArgumentError('GPU vision layers: token index $t out of range');
+        }
+      }
+    }
+    if (hasAttn && (rope == null || rope.length < n * headDim)) {
+      throw ArgumentError('GPU vision layers: bad RoPE table length');
+    }
+
+    final _Buffer visionX, normBuf, slot1, slot2;
+    _Buffer? vBuf, ropeBuf, tokBuf;
+    try {
+      // Copy xs into slot 5 before resizing other scratch slots.
+      visionX = _reserve(5, n * hiddenSize, readback: true);
+      visionX.view.setRange(0, n * hiddenSize, xs);
+      normBuf = _reserve(0, n * hiddenSize);
+      slot1 = _reserve(
+        1,
+        math.max(
+          hasConv ? n * 3 * hiddenSize : n * hiddenSize,
+          n * intermediateSize,
+        ),
+      );
+      slot2 = _reserve(2, math.max(n * hiddenSize, n * intermediateSize));
+      if (hasAttn) {
+        vBuf = _reserve(3, n * maxKvDim);
+        ropeBuf = _reserve(4, n * headDim);
+        ropeBuf.view.setRange(0, n * headDim, rope!);
+      }
+      if (hasConv) {
+        tokBuf = _reserve(6, n);
+        Int32List.view(
+          tokBuf.view.buffer,
+          tokBuf.view.offsetInBytes,
+          n,
+        ).setRange(0, n, rasterToToken!);
+      }
+    } on StateError {
+      _drop(2);
+      _drop(3);
+      _drop(4);
+      _drop(5);
+      _drop(6);
+      return null;
+    }
+
+    return _PreparedVisionLayers(
+      height: height,
+      width: width,
+      n: n,
+      hiddenSize: hiddenSize,
+      intermediateSize: intermediateSize,
+      eps: eps,
+      visionX: visionX,
+      normBuf: normBuf,
+      slot1: slot1,
+      slot2: slot2,
+      vBuf: vBuf,
+      ropeBuf: ropeBuf,
+      tokBuf: tokBuf,
+      layers: resolved,
+    );
+  }
+
+  void _encodeVisionLayer(_PreparedVisionLayers p, _ResolvedVisionLayer l) {
+    final n = p.n, h = p.hiddenSize, inter = p.intermediateSize, eps = p.eps;
+    final x = p.visionX.handle;
+    final norm = p.normBuf.handle;
+    final s1 = p.slot1.handle;
+    final s2 = p.slot2.handle;
+    _rmsNorm(x, 0, l.opNorm.handle, 0, norm, 0, n, h, eps, 0);
+    if (l.isConv) {
+      l.inProj!.encode(norm, s1, 0, n);
+      _visionConv(
+        s1,
+        l.convKernel!.handle,
+        0,
+        p.tokBuf!.handle,
+        s2,
+        p.height,
+        p.width,
+        h,
+        l.kernelSize,
+      );
+      l.outProj.encode(s2, norm, 0, n);
+      _add(norm, 0, x, 0, n * h);
+    } else {
+      final v = p.vBuf!.handle;
+      final rope = p.ropeBuf!.handle;
+      final d = l.headDim;
+      final kvDim = l.kvHeads * d;
+      l.q!.encode(norm, s1, 0, n);
+      l.k!.encode(norm, s2, 0, n);
+      l.v!.encode(norm, v, 0, n);
+      _headNormRope(
+        s1,
+        0,
+        h,
+        l.qNorm!.handle,
+        0,
+        rope,
+        0,
+        d,
+        l.heads,
+        d,
+        n,
+        eps,
+      );
+      _headNormRope(
+        s2,
+        0,
+        kvDim,
+        l.kNorm!.handle,
+        0,
+        rope,
+        0,
+        d,
+        l.kvHeads,
+        d,
+        n,
+        eps,
+      );
+      // norm is no longer read after QKV projections; reuse it for attention output.
+      _attentionFull(s1, s2, v, -1, norm, n, l.heads, l.kvHeads, d);
+      // s1 is no longer read after attention; reuse it for out_proj output.
+      l.outProj.encode(norm, s1, 0, n);
+      _add(s1, 0, x, 0, n * h);
+    }
+    _rmsNorm(x, 0, l.ffnNorm.handle, 0, norm, 0, n, h, eps, 0);
+    l.w1.encode(norm, s1, 0, n);
+    l.w3.encode(norm, s2, 0, n);
+    _swiglu(s1, s2, n * inter);
+    l.w2.encode(s1, norm, 0, n);
+    _add(norm, 0, x, 0, n * h);
+  }
+
   _Buffer _input(Float32List xs, int count) {
     final x = _reserve(0, count);
     // xs may be a previous output. Copy it before resizing any output.
@@ -2125,11 +2590,11 @@ final class GpuLinear {
     return x;
   }
 
-  _Buffer _reserve(int slot, int floats) {
+  _Buffer _reserve(int slot, int floats, {bool readback = false}) {
     final buffer = _scratch[slot];
     if (buffer != null && buffer.length >= floats) return buffer;
     _drop(slot);
-    final grown = _Buffer(floats);
+    final grown = _Buffer(floats, readback: readback);
     _owned.add(grown.handle);
     return _scratch[slot] = grown;
   }
@@ -2150,12 +2615,184 @@ final class GpuLinear {
   void dispose() {
     if (_disposed) return;
     _disposed = true;
+    _visionActive = false;
     _owned.forEach(_release);
     _owned.clear();
     _shared.clear();
     _matrices.clear();
     _vectors.clear();
     _scratch.fillRange(0, _scratch.length, null);
+  }
+}
+
+/// Weight names and parameters for one LFM3-VL vision layer on [GpuLinear].
+final class GpuVisionLayerSpec {
+  const GpuVisionLayerSpec.conv({
+    required this.operatorNorm,
+    required this.inProj,
+    required this.convKernel,
+    required this.outProj,
+    required this.ffnNorm,
+    required this.w1,
+    required this.w3,
+    required this.w2,
+    required this.kernelSize,
+  }) : isConv = true,
+       q = null,
+       k = null,
+       v = null,
+       qNorm = null,
+       kNorm = null,
+       heads = 0,
+       kvHeads = 0,
+       headDim = 0;
+
+  const GpuVisionLayerSpec.attention({
+    required this.operatorNorm,
+    required this.q,
+    required this.k,
+    required this.v,
+    required this.qNorm,
+    required this.kNorm,
+    required this.outProj,
+    required this.ffnNorm,
+    required this.w1,
+    required this.w3,
+    required this.w2,
+    required this.heads,
+    required this.kvHeads,
+    required this.headDim,
+  }) : isConv = false,
+       inProj = null,
+       convKernel = null,
+       kernelSize = 0;
+
+  final bool isConv;
+  final String operatorNorm, outProj, ffnNorm, w1, w3, w2;
+  final String? inProj, convKernel, q, k, v, qNorm, kNorm;
+  final int kernelSize, heads, kvHeads, headDim;
+}
+
+final class _ResolvedVisionLayer {
+  const _ResolvedVisionLayer.conv({
+    required this.opNorm,
+    required this.inProj,
+    required this.convKernel,
+    required this.kernelSize,
+    required this.outProj,
+    required this.ffnNorm,
+    required this.w1,
+    required this.w3,
+    required this.w2,
+  }) : isConv = true,
+       q = null,
+       k = null,
+       v = null,
+       qNorm = null,
+       kNorm = null,
+       heads = 0,
+       kvHeads = 0,
+       headDim = 0;
+
+  const _ResolvedVisionLayer.attention({
+    required this.opNorm,
+    required this.q,
+    required this.k,
+    required this.v,
+    required this.qNorm,
+    required this.kNorm,
+    required this.heads,
+    required this.kvHeads,
+    required this.headDim,
+    required this.outProj,
+    required this.ffnNorm,
+    required this.w1,
+    required this.w3,
+    required this.w2,
+  }) : isConv = false,
+       inProj = null,
+       convKernel = null,
+       kernelSize = 0;
+
+  final bool isConv;
+  final _Buffer opNorm, ffnNorm;
+  final _Matrix outProj, w1, w3, w2;
+  final _Matrix? inProj, q, k, v;
+  final _Buffer? convKernel, qNorm, kNorm;
+  final int kernelSize, heads, kvHeads, headDim;
+}
+
+final class _PreparedVisionLayers {
+  const _PreparedVisionLayers({
+    required this.height,
+    required this.width,
+    required this.n,
+    required this.hiddenSize,
+    required this.intermediateSize,
+    required this.eps,
+    required this.visionX,
+    required this.normBuf,
+    required this.slot1,
+    required this.slot2,
+    required this.vBuf,
+    required this.ropeBuf,
+    required this.tokBuf,
+    required this.layers,
+  });
+
+  final int height, width, n, hiddenSize, intermediateSize;
+  final double eps;
+  final _Buffer visionX, normBuf, slot1, slot2;
+  final _Buffer? vBuf, ropeBuf, tokBuf;
+  final List<_ResolvedVisionLayer> layers;
+}
+
+/// Executes prepared vision layers one command buffer at a time while keeping
+/// the residual stream resident on the GPU across layers.
+final class GpuVisionRunner {
+  GpuVisionRunner._(this._gpu, this._prepared);
+
+  final GpuLinear _gpu;
+  final _PreparedVisionLayers _prepared;
+  bool _closed = false;
+
+  void _checkOpen() {
+    if (_closed) throw StateError('the GPU vision runner is closed');
+    _gpu._checkOpen();
+  }
+
+  /// Runs layer [index] in one command buffer, updating the resident residual.
+  void runLayer(int index) {
+    _checkOpen();
+    _begin();
+    _gpu._encodeVisionLayer(_prepared, _prepared.layers[index]);
+    if (_commit(1) != 1) throw StateError('GPU command buffer failed');
+  }
+
+  /// Owned copy of the current resident residual (`[n, hiddenSize]`).
+  Float32List snapshot() {
+    _checkOpen();
+    return Float32List.fromList(
+      _prepared.visionX.view.sublist(0, _prepared.n * _prepared.hiddenSize),
+    );
+  }
+
+  /// Borrowed view of the current resident residual (`[n, hiddenSize]`),
+  /// valid until the next GPU call or disposal.
+  Float32List view() {
+    _checkOpen();
+    return Float32List.sublistView(
+      _prepared.visionX.view,
+      0,
+      _prepared.n * _prepared.hiddenSize,
+    );
+  }
+
+  /// Releases the active-session lock on the parent [GpuLinear].
+  void close() {
+    if (_closed) return;
+    _closed = true;
+    _gpu._visionActive = false;
   }
 }
 

@@ -125,6 +125,9 @@ static const uint32_t kHeadNormRope[] =
 static const uint32_t kConv[] =
 #include "conv.inc"
     ;
+static const uint32_t kVisionConv[] =
+#include "vision_conv.inc"
+    ;
 static const uint32_t kAttention[] =
 #include "attention.inc"
     ;
@@ -217,7 +220,7 @@ static VkPhysicalDeviceProperties gProperties;
 static VkDeviceSize gMaxBuffer, gHeapSize;
 static VkPipelineLayout gLayout;
 static VkPipeline gGemvQ8, gGemmQ8, gGemvQ4, gGemmQ4, gRmsNorm, gHeadNormRope, gConv,
-    gAttention, gAttentionSplit, gAttentionMerge, gSwiglu, gCopy, gAdd, gSteer, gQuantize,
+    gVisionConv, gAttention, gAttentionSplit, gAttentionMerge, gSwiglu, gCopy, gAdd, gSteer, gQuantize,
     gGemmQ8I8, gGemmQ4I8, gAttentionF16, gAttentionSplitF16, gF32ToF16, gAttentionLong,
     gAttentionLongF16;
 static const uint32_t kDecodeRows[] = {1, 2, 4};
@@ -479,6 +482,7 @@ LAB_EXPORT int64_t lab_gpu_init(void) {
   PIPELINE(gRmsNorm, kRmsNorm);
   PIPELINE(gHeadNormRope, kHeadNormRope);
   PIPELINE(gConv, kConv);
+  PIPELINE(gVisionConv, kVisionConv);
   PIPELINE(gAttention, kAttention);
   // Split attention is optional: a driver that rejects its shaders falls
   // back to the whole kernel (lab_gpu_enc_attention_split).
@@ -975,6 +979,22 @@ LAB_EXPORT void lab_gpu_enc_conv(int64_t bcx, int64_t weight, int64_t weightOffs
   dispatch(kKindConv, gConv, &p, sizeof p, groups(width, 256), 1);
   wrote(history);
   wrote(y);
+}
+
+typedef struct {
+  uint64_t bc, weight, tokens, out;
+  uint32_t height, width, channels, k;
+} VisionConvParams;
+
+LAB_EXPORT void lab_gpu_enc_vision_conv(int64_t bc, int64_t weight, int64_t weightOffset,
+                                        int64_t tokens, int64_t out, int64_t height, int64_t width,
+                                        int64_t channels, int64_t k) {
+  const VisionConvParams p = {at(bc, 0),      at(weight, weightOffset), at(tokens, 0),
+                              at(out, 0),     (uint32_t)height,         (uint32_t)width,
+                              (uint32_t)channels, (uint32_t)k};
+  dispatch(kKindConv, gVisionConv, &p, sizeof p, groups(channels, 256),
+           (uint32_t)(height * width));
+  wrote(out);
 }
 
 typedef struct {

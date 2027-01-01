@@ -537,6 +537,48 @@ kernel void conv(device const float* bcx [[buffer(0)]],
   for (uint r = 0; r + 1 < k; r++) history[r * w + ch] = past[r];
 }
 
+struct VisionConvParams {
+  uint height, width, channels, k;
+};
+
+// 2D gated depthwise spatial convolution for LFM3-VL vision layers:
+// bc holds [n, 3 * channels] (B, C, X per token), weight holds
+// [channels, k, k], tokens maps raster position (y * width + x) to token
+// index, and out receives [n, channels].
+kernel void vision_conv(device const float* bc [[buffer(0)]],
+                        device const float* weight [[buffer(1)]],
+                        device const uint* tokens [[buffer(2)]],
+                        device float* out [[buffer(3)]],
+                        constant VisionConvParams& p [[buffer(4)]],
+                        uint2 gid [[thread_position_in_grid]]) {
+  const uint c = gid.x;
+  const uint pos = gid.y;
+  const uint h = p.channels;
+  if (c >= h || pos >= p.height * p.width) return;
+  const int y = (int)(pos / p.width);
+  const int x = (int)(pos % p.width);
+  const int k = (int)p.k;
+  const int half_k = k / 2;
+  const int gh = (int)p.height;
+  const int gw = (int)p.width;
+  device const float* kw = weight + (ulong)c * (ulong)(k * k);
+  float sum = 0.0f;
+  for (int ky = 0; ky < k; ky++) {
+    const int row = y + ky - half_k;
+    if (row < 0 || row >= gh) continue;
+    for (int kx = 0; kx < k; kx++) {
+      const int col = x + kx - half_k;
+      if (col < 0 || col >= gw) continue;
+      const uint src = tokens[row * gw + col];
+      device const float* in_row = bc + (ulong)src * 3 * h;
+      const float gated = in_row[c] * in_row[2 * h + c];
+      sum += gated * kw[ky * k + kx];
+    }
+  }
+  const uint t = tokens[pos];
+  out[(ulong)t * h + c] = sum * bc[(ulong)t * 3 * h + h + c];
+}
+
 struct AttentionParams {
   uint position;  // of token 0 (or total keys when full != 0)
   uint window;    // 0: every earlier key; else the last `window` keys
@@ -1232,7 +1274,7 @@ static id<MTLCommandQueue> gQueue;
 static __unsafe_unretained id<MTLComputePipelineState> gGemvQ8Rows[2], gGemvQ4Rows[2];
 static id<MTLComputePipelineState> gDecodePipelines[4];  // keeps them alive
 static id<MTLComputePipelineState> gGemvQ8, gGemmQ8, gGemvQ4, gGemmQ4, gTouch, gRmsNorm, gHeadNormRope, gConv,
-    gAttention, gAttentionSplit, gAttentionMerge, gSwiglu, gCopy, gSteer, gAdd, gAttentionF16,
+    gVisionConv, gAttention, gAttentionSplit, gAttentionMerge, gSwiglu, gCopy, gSteer, gAdd, gAttentionF16,
     gAttentionSplitF16, gF32ToF16, gAttentionLong, gAttentionLongF16, gAttentionTilesF32_64,
     gAttentionTilesF32_128, gAttentionTilesF16_128;
 static double gLastGpuMs;
@@ -1331,6 +1373,7 @@ int64_t lab_gpu_init(void) {
     gRmsNorm = pipeline(library, @"rms_norm");
     gHeadNormRope = pipeline(library, @"head_norm_rope");
     gConv = pipeline(library, @"conv");
+    gVisionConv = pipeline(library, @"vision_conv");
     gAttention = pipeline(library, @"attention");
     // Optional: without them lab_gpu_enc_attention_split falls back to the
     // whole kernel.
@@ -1350,7 +1393,7 @@ int64_t lab_gpu_init(void) {
     gAdd = pipeline(library, @"add_f32");
     gReady = gGemvQ8Rows[0] && gGemvQ8Rows[1] && gGemvQ4Rows[0] && gGemvQ4Rows[1] && gGemvQ8 &&
              gGemmQ8 && gGemvQ4 && gGemmQ4 && gTouch && gRmsNorm && gHeadNormRope && gConv &&
-             gAttention && gSwiglu && gCopy && gSteer && gAdd;
+             gVisionConv && gAttention && gSwiglu && gCopy && gSteer && gAdd;
     return gReady;
   }
 }
@@ -1823,6 +1866,26 @@ void lab_gpu_enc_conv(int64_t bcx, int64_t weight, int64_t weightOffset, int64_t
   [gEnc setBytes:&p length:sizeof p atIndex:4];
   [gEnc dispatchThreads:MTLSizeMake((NSUInteger)width, 1, 1)
       threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+  profiled(kKindConv);
+}
+
+typedef struct {
+  uint32_t height, width, channels, k;
+} VisionConvParams;
+
+void lab_gpu_enc_vision_conv(int64_t bc, int64_t weight, int64_t weightOffset, int64_t tokens,
+                             int64_t out, int64_t height, int64_t width, int64_t channels,
+                             int64_t k) {
+  const VisionConvParams p = {(uint32_t)height, (uint32_t)width, (uint32_t)channels, (uint32_t)k};
+  [gEnc setComputePipelineState:gVisionConv];
+  [gEnc setBuffer:gTable[bc] offset:0 atIndex:0];
+  [gEnc setBuffer:gTable[weight] offset:(NSUInteger)weightOffset atIndex:1];
+  [gEnc setBuffer:gTable[tokens] offset:0 atIndex:2];
+  [gEnc setBuffer:gTable[out] offset:0 atIndex:3];
+  [gEnc setBytes:&p length:sizeof p atIndex:4];
+  [gEnc dispatchThreadgroups:MTLSizeMake(((NSUInteger)channels + 255) / 256,
+                                         (NSUInteger)(height * width), 1)
+       threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
   profiled(kKindConv);
 }
 
