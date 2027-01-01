@@ -1,3 +1,38 @@
+## 0.7.3
+
+- Audio log-mel feature extraction (`Lfm3AudioFrontend`) now uses a
+  400-point real-input mixed-radix FFT (200-point complex FFT factored as
+  8 x 5 x 5) and sparse Slaney mel filter bank instead of a direct DFT,
+  running frames in parallel in C (`lab_audio_log_mel`) when native kernels
+  are loaded and falling back to the same FFT in Dart. On an M2 Max, 30 s
+  of audio (2,999 frames) drops from 1,564 ms to 3.01 ms in C (520 times as
+  fast) and 28 ms in Dart (56 times); a 1 s LiveASR chunk drops from 55 ms
+  to 0.11 ms in C and 0.53 ms in Dart, with zero max difference between the
+  two paths.
+- Vision full attention on Apple7+ Metal GPUs now tiles 32 queries by 32
+  keys using `simdgroup_float8x8` matrices (`attention_full_tiles` for
+  `head_dim` 64 and 128 when `n >= 32`, toggled with `setMatrixChunks`).
+  On an M2 Max with LFM3-VL-2B, 1,024-token image encoding (3,888 patches)
+  drops from 1,384 ms to 586 ms (2.36 times as fast; attention+FFN layers
+  from 1,025 ms to 241 ms, 4.25 times), and 256-token encoding drops from
+  190 ms to 146 ms (attention+FFN from 80 ms to 43 ms), within a relative
+  L2 of 2.7e-5 of the reference kernel.
+- Speech generation (`Lfm3AudioGenerator`, used by `AudioSynthesizer`)
+  computes `a.gen.code.proj_in` once per frame across the three MaskGIT
+  passes, uses native C kernels for RMSNorm, residual addition, SwiGLU and
+  attention (`nativeFullAttention` for the Depthformer and sliding-window
+  gated `nativeAttention` for LiquidCodec), adds block-level Q4/Q8
+  `NativeMatrix.addRow` with table-backed `halfToDouble`, and reuses RoPE,
+  sampler and inverse FFT buffers. On an M2 Max with LFM3-Omni-2B Q4
+  (`int8Inputs: true`), `sampleFrame` drops from 24.3 ms to 18.8 ms a frame
+  (1.30 times as fast), single-frame LiquidCodec from 6.46 ms to 4.88 ms
+  (1.32 times) and `feedback` from 0.62 ms to 0.037 ms (16.6 times).
+- `validateAudioBundle` and `validateOmniBundle` verify the largest payload
+  (`language/lfm3-q4.cache`, with per-MiB cancellation checks) on the
+  caller isolate while hashing `mmproj` and metadata in parallel on a
+  worker isolate. On an M2 Max, verifying the 1.4 GB LFM3-Omni Q4 bundle
+  drops from 914 ms to 801 ms (1.14 times as fast).
+
 ## 0.7.2
 
 - Vision bundles load faster and wait until the first image to build the
