@@ -1006,6 +1006,121 @@ void main() {
         expect(MappedFile.isMapped(cache.path), isFalse);
       });
 
+      test('tiled full attention matches reference kernel across shapes', () {
+        for (final (n, heads, kvHeads, hd) in [
+          (32, 4, 2, 64),
+          (33, 4, 2, 64),
+          (65, 8, 4, 64),
+          (96, 4, 4, 128),
+          (70, 4, 2, 128),
+        ]) {
+          final h = heads * hd;
+          final kv = kvHeads * hd;
+          final qW = NativeQ8Matrix.quantize(values(h * h), h, h);
+          final kW = NativeQ8Matrix.quantize(values(kv * h), kv, h);
+          final vW = NativeQ8Matrix.quantize(values(kv * h), kv, h);
+          final oW = NativeQ8Matrix.quantize(values(h * h), h, h);
+          addTearDown(() {
+            qW.free();
+            kW.free();
+            vW.free();
+            oW.free();
+          });
+          final qNorm = Float32List.fromList([
+            for (var i = 0; i < hd; i++) 0.9 + (i % 7) * 0.03,
+          ]);
+          final kNorm = Float32List.fromList([
+            for (var i = 0; i < hd; i++) 1.05 - (i % 5) * 0.04,
+          ]);
+          final rope = Float32List(n * hd);
+          for (var t = 0; t < n; t++) {
+            for (var i = 0; i < hd ~/ 2; i++) {
+              final angle = (t + 1) * (i + 1) * 0.031;
+              rope[t * hd + i] = math.cos(angle);
+              rope[t * hd + hd ~/ 2 + i] = math.sin(angle);
+            }
+          }
+          final xs = values(n * h);
+          final local = GpuLinear.start()!;
+          addTearDown(local.dispose);
+          local
+            ..upload('q', qW)
+            ..upload('k', kW)
+            ..upload('v', vW)
+            ..upload('o', oW)
+            ..uploadVector('qn', qNorm)
+            ..uploadVector('kn', kNorm);
+
+          GpuForward.setMatrixChunks(false);
+          final ref = local.tryVisionAttention(
+            q: 'q',
+            k: 'k',
+            v: 'v',
+            out: 'o',
+            qNorm: 'qn',
+            kNorm: 'kn',
+            xs: xs,
+            rope: rope,
+            n: n,
+            heads: heads,
+            kvHeads: kvHeads,
+            headDim: hd,
+            eps: 1e-5,
+          )!;
+          final refCopy = Float32List.fromList(ref);
+          GpuForward.setMatrixChunks(true);
+          addTearDown(() => GpuForward.setMatrixChunks(true));
+          final tiled = Float32List.fromList(
+            local.tryVisionAttention(
+              q: 'q',
+              k: 'k',
+              v: 'v',
+              out: 'o',
+              qNorm: 'qn',
+              kNorm: 'kn',
+              xs: xs,
+              rope: rope,
+              n: n,
+              heads: heads,
+              kvHeads: kvHeads,
+              headDim: hd,
+              eps: 1e-5,
+            )!,
+          );
+          final tiledAgain = local.tryVisionAttention(
+            q: 'q',
+            k: 'k',
+            v: 'v',
+            out: 'o',
+            qNorm: 'qn',
+            kNorm: 'kn',
+            xs: xs,
+            rope: rope,
+            n: n,
+            heads: heads,
+            kvHeads: kvHeads,
+            headDim: hd,
+            eps: 1e-5,
+          )!;
+          expect(
+            Uint32List.sublistView(tiledAgain),
+            orderedEquals(Uint32List.sublistView(tiled)),
+            reason: 'deterministic n=$n heads=$heads kvHeads=$kvHeads hd=$hd',
+          );
+          var sumSq = 0.0, refSq = 0.0;
+          for (var i = 0; i < refCopy.length; i++) {
+            final d = tiled[i] - refCopy[i];
+            sumSq += d * d;
+            refSq += refCopy[i] * refCopy[i];
+          }
+          expect(
+            math.sqrt(sumSq / refSq),
+            lessThan(1e-5),
+            reason: 'n=$n heads=$heads kvHeads=$kvHeads hd=$hd',
+          );
+        }
+      });
+
       test('frees its buffers once and then refuses work', () {
         final live = GpuForward.liveBuffers;
         final other = GpuLinear.start()!;

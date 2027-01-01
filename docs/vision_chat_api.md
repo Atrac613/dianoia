@@ -10,8 +10,10 @@ supports it. `LocalVisionModel` quantizes the vision encoder's linear
 weights to Q8 or reuses cached Q8 weights on the first image. It runs their
 products on the same backend as the language model. On the GPU, each attention
 block runs its query, key and value projections, Q/K head RMSNorm and axial
-RoPE, bidirectional full attention (tiling past threadgroup or shared memory
-limits) and output projection in one command buffer. Each feed-forward block
+RoPE, bidirectional full attention (using SIMD-group matrix tiles of 32
+queries by 32 keys on Apple7+ Metal GPUs when head_dim is 64 or 128 and
+n >= 32, or tiling past threadgroup/shared memory limits otherwise) and
+output projection in one command buffer. Each feed-forward block
 runs its RMSNorm, gate and up projections, SwiGLU gate and down projection in
 one command buffer. If a block or group lacks a GPU weight, exceeds a Vulkan
 dispatch limit or lacks scratch space, the encoder falls back to grouped or
