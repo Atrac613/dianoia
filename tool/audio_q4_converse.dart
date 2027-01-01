@@ -34,6 +34,7 @@ Future<void> main(List<String> args) async {
       q8CachePath: '$dir/language/lfm3-q4.cache',
       gpu: gpu,
     );
+    if (gpu) generator.useGpu();
     session = AudioConversationSession(
       model,
       BpeTokenizer.load('$dir/language'),

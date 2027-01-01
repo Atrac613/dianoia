@@ -133,10 +133,12 @@ final class AudioSynthesizer {
   /// [ArgumentError] when [dir] holds no such bundle.
   ///
   /// [backend], [contextLength] and [threads] are as for [LocalModel.load];
-  /// a prompt and its frames must fit in [contextLength]. With [int8Inputs]
-  /// the speech generator's quantized products take int8 inputs, about 1.4
-  /// times faster than float inputs and slightly different speech; it is
-  /// what keeps an iPhone 15 Pro Max at real time.
+  /// a prompt and its frames must fit in [contextLength]. When the language
+  /// model runs on the GPU, the speech Depthformer follows it onto the GPU
+  /// while the codec stays on the CPU to overlap with the language pass. With
+  /// [int8Inputs] the CPU speech products (including the overlapped codec)
+  /// take int8 inputs, about 1.4 times faster than float inputs and slightly
+  /// different speech; it is what keeps an iPhone 15 Pro Max at real time.
   static Future<AudioSynthesizer> load(
     String dir, {
     InferenceBackend backend = InferenceBackend.auto,
@@ -167,6 +169,14 @@ final class AudioSynthesizer {
         backend: backend,
         contextLength: contextLength,
       );
+      if (model.gpu != null) {
+        try {
+          generator.useGpu();
+        } catch (_) {
+          await model.close();
+          rethrow;
+        }
+      }
       return AudioSynthesizer._(model, tokenizer, generator, owned: true);
     } catch (_) {
       generator.close();

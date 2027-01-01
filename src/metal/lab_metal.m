@@ -1909,12 +1909,14 @@ void lab_gpu_enc_attention_f16(int64_t q, int64_t keys, int64_t values, int64_t 
   encode_attention(1, q, keys, values, gate, out, position, n, heads, kvHeads, hd, window);
 }
 
-// Bidirectional full attention over all n tokens, ungated, for vision
-// layers. Uses SIMD-group tiles on Apple7+ when matrix chunks are enabled
-// and head_dim is 64 or 128 (n >= 32), else the whole kernel while n scores
-// fit in threadgroup memory, then the tiled long kernel.
-void lab_gpu_enc_attention_full(int64_t q, int64_t keys, int64_t values, int64_t out, int64_t n,
-                                int64_t heads, int64_t kvHeads, int64_t hd) {
+// Bidirectional full attention over all n tokens (with optional per-head
+// gate when gate >= 0), for vision and audio Depthformer layers. Uses
+// SIMD-group tiles on Apple7+ when matrix chunks are enabled and head_dim
+// is 64 or 128 (n >= 32), else the whole kernel while n scores fit in
+// threadgroup memory, then the tiled long kernel.
+void lab_gpu_enc_attention_full(int64_t q, int64_t keys, int64_t values, int64_t gate,
+                                int64_t out, int64_t n, int64_t heads, int64_t kvHeads,
+                                int64_t hd) {
   const AttentionParams p = {(uint32_t)n,
                              0u,
                              (uint32_t)heads,
@@ -1922,7 +1924,7 @@ void lab_gpu_enc_attention_full(int64_t q, int64_t keys, int64_t values, int64_t
                              (uint32_t)(kvHeads * hd),
                              (uint32_t)(heads / kvHeads),
                              (float)(1.0 / sqrt((double)hd)),
-                             0u,
+                             gate >= 0 ? 1u : 0u,
                              1u,
                              (uint32_t)n};
   const id<MTLComputePipelineState> tiled =
@@ -1934,7 +1936,7 @@ void lab_gpu_enc_attention_full(int64_t q, int64_t keys, int64_t values, int64_t
     [gEnc setBuffer:gTable[q] offset:0 atIndex:0];
     [gEnc setBuffer:gTable[keys] offset:0 atIndex:1];
     [gEnc setBuffer:gTable[values] offset:0 atIndex:2];
-    [gEnc setBuffer:gTable[q] offset:0 atIndex:3];
+    [gEnc setBuffer:gTable[gate >= 0 ? gate : q] offset:0 atIndex:3];
     [gEnc setBuffer:gTable[out] offset:0 atIndex:4];
     [gEnc setBytes:&p length:sizeof p atIndex:5];
     [gEnc dispatchThreadgroups:MTLSizeMake((NSUInteger)heads, ((NSUInteger)n + 31) / 32, 1)
@@ -1948,7 +1950,7 @@ void lab_gpu_enc_attention_full(int64_t q, int64_t keys, int64_t values, int64_t
   [gEnc setBuffer:gTable[q] offset:0 atIndex:0];
   [gEnc setBuffer:gTable[keys] offset:0 atIndex:1];
   [gEnc setBuffer:gTable[values] offset:0 atIndex:2];
-  [gEnc setBuffer:gTable[q] offset:0 atIndex:3];
+  [gEnc setBuffer:gTable[gate >= 0 ? gate : q] offset:0 atIndex:3];
   [gEnc setBuffer:gTable[out] offset:0 atIndex:4];
   [gEnc setBytes:&p length:sizeof p atIndex:5];
   if (fits) {

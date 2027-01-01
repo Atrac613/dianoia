@@ -7,6 +7,7 @@ import 'package:crypto/crypto.dart';
 import 'package:dianoia/lab.dart';
 import 'package:test/test.dart';
 import 'support/gguf_fixture.dart';
+import 'support/gpu_host.dart';
 import 'support/synthetic_tokenizer.dart';
 import 'support/vision_model_fixture.dart';
 
@@ -401,6 +402,115 @@ void main() {
         await model.close();
       }
     });
+
+    test(
+      'GPU Depthformer matches upstream oracle, sampling, and frees buffers',
+      () {
+        final liveBefore = GpuForward.liveBuffers;
+        expect(g.onGpu, isFalse);
+        final cpuGen = Lfm3AudioGenerator.load('${temp.path}/mmproj.gguf');
+        addTearDown(cpuGen.close);
+        expect(g.useGpu(), isTrue);
+        expect(g.onGpu, isTrue);
+        expect(g.useGpu(), isTrue);
+        expect(GpuForward.liveBuffers, greaterThan(liveBefore));
+
+        _compare(g, oracle, 3e-4);
+
+        final h = Float32List.fromList([
+          for (var i = 0; i < 32; i++) i / 16 - 1,
+        ]);
+        final allMasked = List.filled(g.codebooks, -1);
+        final partial = [3, -1, 7, -1, 0, -1, 1, -1, 2, -1, 5, -1];
+        for (final codes in [allMasked, partial]) {
+          final cpu = cpuGen.depthLogits(h, codes);
+          final gpu = g.depthLogits(h, codes);
+          _near(gpu, cpu, 3e-4, 'gpu depthLogits');
+          final some = g.depthLogits(h, codes, only: [9, 2, 4, 2]);
+          final v = g.vocabSize;
+          for (var cb = 0; cb < g.codebooks; cb++) {
+            final expected = [2, 4, 9].contains(cb)
+                ? gpu.sublist(cb * v, (cb + 1) * v)
+                : Float32List(v);
+            expect(some.sublist(cb * v, (cb + 1) * v), orderedEquals(expected));
+          }
+        }
+
+        final gpuHist = <List<int>>[], cpuHist = <List<int>>[];
+        final rGpu = math.Random(7), rCpu = math.Random(7);
+        final rRepeat = math.Random(7);
+        for (var i = 0; i < 6; i++) {
+          final hidden = Float32List.fromList([
+            for (var j = 0; j < 32; j++) math.sin(i + j * 0.7) * 2,
+          ]);
+          final a = g.sampleFrame(
+            hidden,
+            rGpu,
+            temperature: 0.0,
+            repetitionPenalty: 1.2,
+            history: gpuHist,
+          );
+          final b = cpuGen.sampleFrame(
+            hidden,
+            rCpu,
+            temperature: 0.0,
+            repetitionPenalty: 1.2,
+            history: cpuHist,
+          );
+          final repeat = g.sampleFrame(
+            hidden,
+            rRepeat,
+            temperature: 0.0,
+            repetitionPenalty: 1.2,
+            history: gpuHist,
+          );
+          expect(a, b, reason: 'greedy frame $i');
+          expect(repeat, a, reason: 'deterministic GPU frame $i');
+          gpuHist.add(a);
+          cpuHist.add(b);
+        }
+
+        g.close();
+        expect(g.onGpu, isFalse);
+        expect(GpuForward.liveBuffers, liveBefore);
+        expect(() => g.useGpu(), throwsStateError);
+      },
+      skip: gpuStarts ? false : gpuDoesNotStartSkip,
+    );
+
+    test(
+      'AudioSynthesizer runs Depthformer on GPU with overlapped CPU codec',
+      () async {
+        final liveBefore = GpuForward.liveBuffers;
+        await prepareVisionFixture(temp);
+        final bundle = Directory('${temp.path}/bundle_gpu')..createSync();
+        final language = '${bundle.path}/language';
+        Directory('${temp.path}/backbone').renameSync(language);
+        writeSyntheticTokenizer(
+          language,
+          additionalSpecials: ['<|audio_out|>', '<|audio_start|>'],
+        );
+        File(
+          '${temp.path}/mmproj.gguf',
+        ).copySync('${bundle.path}/${Lfm3AudioQ4Source.audio.name}');
+        final synth = await AudioSynthesizer.load(
+          bundle.path,
+          backend: InferenceBackend.gpu,
+          contextLength: 512,
+          threads: 2,
+        );
+        try {
+          expect(synth.backend, InferenceBackend.gpu);
+          final result = await synth.synthesize('Hello', maxFrames: 3);
+          expect(result.samples.length, result.frames * g.frameSamples);
+          expect(result.samples.every((s) => s.isFinite), isTrue);
+        } finally {
+          await synth.close();
+        }
+        expect(GpuForward.liveBuffers, liveBefore);
+      },
+      skip: gpuStarts ? false : gpuDoesNotStartSkip,
+    );
   }, skip: supported ? false : 'native kernels unavailable');
   test(
     'TTS prompt uses language/voice instructions and rejects control markers',

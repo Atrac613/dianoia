@@ -7,6 +7,7 @@ import 'dart:typed_data';
 import 'audio_gguf.dart';
 import 'config.dart';
 import 'gguf.dart';
+import 'gpu.dart';
 import 'matmul.dart';
 import 'native.dart';
 import 'ops.dart';
@@ -340,6 +341,102 @@ final class Lfm3AudioGenerator {
   final Map<String, _Matrix> _matrices;
   final List<_Matrix> _heads;
   final _streams = <LiquidCodecStream>{};
+  GpuDepthformer? _gpuDepth;
+
+  /// Whether the Depthformer runs on the GPU ([useGpu]).
+  bool get onGpu => _gpuDepth != null;
+
+  /// Moves the Depthformer's MaskGIT passes (`proj_in`, transformer layers,
+  /// `output_norm` and per-codebook heads) to the GPU, one command buffer per
+  /// pass. Returns false when the GPU is unavailable, the Depthformer holds
+  /// float matrices instead of quantized blocks, or its head dimension is
+  /// unsupported.
+  ///
+  /// [LiquidCodecStream] and [feedback] stay on the CPU so codec decoding can
+  /// keep overlapping with [TextModel.forward] via `meanwhile`. Call while no
+  /// other isolate is encoding a GPU command buffer.
+  bool useGpu() {
+    _open();
+    if (_gpuDepth != null) return true;
+    final g = _depth;
+    if (g.d % 4 != 0 || g.d > 512) return false;
+    final projIn = _matrices['a.gen.code.proj_in.weight']?.native;
+    if (projIn == null) return false;
+    final headMatrices = <NativeQ4Matrix>[];
+    for (final head in _heads) {
+      final m = head.native;
+      if (m == null) return false;
+      headMatrices.add(m);
+    }
+    final layers = <GpuDepthformerLayer>[];
+    for (var i = 0; i < g.layers; i++) {
+      final p = '${g.prefix}blk.$i.';
+      final q = _matrices['${p}attn_q.weight']?.native;
+      final k = _matrices['${p}attn_k.weight']?.native;
+      final v = _matrices['${p}attn_v.weight']?.native;
+      final gate = _matrices['${p}attn_gate.weight']?.native;
+      final out = _matrices['${p}attn_out.weight']?.native;
+      final ffnGate = _matrices['${p}ffn_gate.weight']?.native;
+      final ffnUp = _matrices['${p}ffn_up.weight']?.native;
+      final ffnDown = _matrices['${p}ffn_down.weight']?.native;
+      if (q == null ||
+          k == null ||
+          v == null ||
+          gate == null ||
+          out == null ||
+          ffnGate == null ||
+          ffnUp == null ||
+          ffnDown == null) {
+        return false;
+      }
+      layers.add(
+        GpuDepthformerLayer(
+          ln1: _floats['${p}ln1.weight']!,
+          ln2: _floats['${p}ln2.weight']!,
+          qNorm: _floats['${p}attn_q_norm.weight']!,
+          kNorm: _floats['${p}attn_k_norm.weight']!,
+          q: q,
+          k: k,
+          v: v,
+          gate: gate,
+          out: out,
+          ffnGate: ffnGate,
+          ffnUp: ffnUp,
+          ffnDown: ffnDown,
+        ),
+      );
+    }
+    final pair = g.d ~/ 2;
+    final rope = Float32List(codebooks * g.d);
+    for (var t = 0; t < codebooks; t++) {
+      g.rope.setPosition(t);
+      rope
+        ..setAll(t * g.d, g.rope.cos)
+        ..setAll(t * g.d + pair, g.rope.sin);
+    }
+    final gpu = GpuDepthformer.create(
+      codebooks: codebooks,
+      vocabSize: vocabSize,
+      hiddenSize: hiddenSize,
+      dModel: g.h,
+      intermediateSize: g.f,
+      heads: g.heads,
+      kvHeads: g.kvHeads,
+      headDim: g.d,
+      eps: 1e-5,
+      projIn: projIn,
+      projBias: _floats['a.gen.code.proj_in.bias']!,
+      maskEmbd: _floats['a.gen.code.mask_embd']!,
+      outputNorm: _floats['a.gen.code.output_norm.weight']!,
+      headNorm: _floats['a.gen.code.head_norm.weight']!,
+      headMatrices: headMatrices,
+      layers: layers,
+      rope: rope,
+    );
+    if (gpu == null) return false;
+    _gpuDepth = gpu;
+    return true;
+  }
 
   /// Whether the depth decoder's and codec's products take int8 inputs
   /// (see [Lfm3AudioGenerator.load]).
@@ -352,6 +449,8 @@ final class Lfm3AudioGenerator {
   void close() {
     if (_closed) return;
     _closed = true;
+    _gpuDepth?.dispose();
+    _gpuDepth = null;
     for (final stream in _streams.toList()) {
       stream.close();
     }
@@ -599,6 +698,24 @@ final class Lfm3AudioGenerator {
     if (rows.any((cb) => cb < 0 || cb >= codebooks)) {
       throw ArgumentError('invalid depth codebooks');
     }
+    final gpu = _gpuDepth;
+    if (gpu != null) {
+      if (capture == null && codes.every((c) => c < 0)) {
+        gpu.projectAndRunPass0(hidden, rows);
+      } else {
+        gpu.project(hidden);
+        _fillDepthInput(gpu.projectedView, codes, gpu.inputView);
+        capture?.call('input', Float32List.fromList(gpu.inputView));
+        gpu.runPass(rows, capture: capture);
+      }
+      final logits = Float32List(codebooks * vocabSize);
+      final src = gpu.logitsView, stride = gpu.logitStride;
+      for (final cb in rows) {
+        logits.setRange(cb * vocabSize, (cb + 1) * vocabSize, src, cb * stride);
+      }
+      capture?.call('logits', Float32List.fromList(logits));
+      return logits;
+    }
     final projected = _linear('a.gen.code.proj_in', hidden, 1, bias: true);
     return _depthLogitsProjected(
       projected,
@@ -607,6 +724,27 @@ final class Lfm3AudioGenerator {
       copyInput: false,
       capture: capture,
     );
+  }
+
+  void _fillDepthInput(
+    Float32List projected,
+    List<int> codes,
+    Float32List dst,
+  ) {
+    final h = _depth.h;
+    if (!identical(dst, projected)) dst.setRange(0, codebooks * h, projected);
+    final mask = _floats['a.gen.code.mask_embd']!;
+    for (var cb = 0; cb < codebooks; cb++) {
+      final code = codes[cb];
+      if (code < 0) {
+        final base = cb * h;
+        for (var j = 0; j < h; j++) {
+          dst[base + j] += mask[j];
+        }
+      } else {
+        _heads[cb].addRow(code, dst, cb * h);
+      }
+    }
   }
 
   Float32List _depthLogitsProjected(
@@ -618,18 +756,7 @@ final class Lfm3AudioGenerator {
   }) {
     final h = _depth.h;
     final input = copyInput ? Float32List.fromList(projected) : projected;
-    final mask = _floats['a.gen.code.mask_embd']!;
-    for (var cb = 0; cb < codebooks; cb++) {
-      final code = codes[cb];
-      if (code < 0) {
-        final base = cb * h;
-        for (var j = 0; j < h; j++) {
-          input[base + j] += mask[j];
-        }
-      } else {
-        _heads[cb].addRow(code, input, cb * h);
-      }
-    }
+    _fillDepthInput(projected, codes, input);
     capture?.call('input', Float32List.fromList(input));
     final output = _graph(_depth, input, codebooks, capture: capture);
     capture?.call('embedding', Float32List.fromList(output));
@@ -720,6 +847,43 @@ final class Lfm3AudioGenerator {
     }
     final order = List.generate(codebooks, (i) => i)..shuffle(random);
     final codes = List.filled(codebooks, -1);
+    final gpu = _gpuDepth;
+    if (gpu != null) {
+      final stride = gpu.logitStride;
+      final first = order.sublist(0, 4);
+      gpu.projectAndRunPass0(hidden, first);
+      final logits = gpu.logitsView;
+      for (final cb in first) {
+        codes[cb] = _sampleCodebook(
+          logits,
+          cb,
+          history,
+          random,
+          temperature,
+          topK,
+          repetitionPenalty,
+          stride: stride,
+        );
+      }
+      for (var pass = 1; pass < 3; pass++) {
+        final sampled = order.sublist(pass * 4, pass * 4 + 4);
+        _fillDepthInput(gpu.projectedView, codes, gpu.inputView);
+        gpu.runPass(sampled);
+        for (final cb in sampled) {
+          codes[cb] = _sampleCodebook(
+            logits,
+            cb,
+            history,
+            random,
+            temperature,
+            topK,
+            repetitionPenalty,
+            stride: stride,
+          );
+        }
+      }
+      return codes;
+    }
     final projected = _linear('a.gen.code.proj_in', hidden, 1, bias: true);
     for (var pass = 0; pass < 3; pass++) {
       // Each pass samples four codebooks: only their heads are needed.
@@ -758,9 +922,11 @@ final class Lfm3AudioGenerator {
     math.Random random,
     double temperature,
     int topK,
-    double repetitionPenalty,
-  ) {
+    double repetitionPenalty, {
+    int? stride,
+  }) {
     final n = vocabSize;
+    final rowStride = stride ?? n;
     final seen = _seen.length == n ? _seen : (_seen = Uint8List(n));
     seen.fillRange(0, n, 0);
     for (final frame in history) {
@@ -768,7 +934,7 @@ final class Lfm3AudioGenerator {
     }
     final scores = _scores.length == n ? _scores : (_scores = Float64List(n));
     for (var v = 0; v < n; v++) {
-      var score = logits[cb * n + v].toDouble();
+      var score = logits[cb * rowStride + v].toDouble();
       if (seen[v] == 1) {
         score = score < 0
             ? score * repetitionPenalty

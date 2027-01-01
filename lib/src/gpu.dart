@@ -282,14 +282,14 @@ external void _attention(
   int window,
 );
 
-@Native<Void Function(Int64, Int64, Int64, Int64, Int64, Int64, Int64, Int64)>(
-  symbol: 'lab_gpu_enc_attention_full',
-  isLeaf: true,
-)
+@Native<
+  Void Function(Int64, Int64, Int64, Int64, Int64, Int64, Int64, Int64, Int64)
+>(symbol: 'lab_gpu_enc_attention_full', isLeaf: true)
 external void _attentionFull(
   int q,
   int keys,
   int values,
+  int gate,
   int out,
   int n,
   int heads,
@@ -2044,6 +2044,7 @@ final class GpuLinear {
       qBuf.handle,
       kBuf.handle,
       vBuf.handle,
+      -1,
       xBuf.handle,
       n,
       heads,
@@ -2155,5 +2156,596 @@ final class GpuLinear {
     _matrices.clear();
     _vectors.clear();
     _scratch.fillRange(0, _scratch.length, null);
+  }
+}
+
+/// Weights of one Depthformer transformer layer for [GpuDepthformer].
+final class GpuDepthformerLayer {
+  const GpuDepthformerLayer({
+    required this.ln1,
+    required this.ln2,
+    required this.qNorm,
+    required this.kNorm,
+    required this.q,
+    required this.k,
+    required this.v,
+    required this.gate,
+    required this.out,
+    required this.ffnGate,
+    required this.ffnUp,
+    required this.ffnDown,
+  });
+
+  final Float32List ln1, ln2, qNorm, kNorm;
+  final CachedMatrix q, k, v, gate, out, ffnGate, ffnUp, ffnDown;
+}
+
+final class _DepthLayer {
+  const _DepthLayer({
+    required this.ln1,
+    required this.ln2,
+    required this.qNorm,
+    required this.kNorm,
+    required this.q,
+    required this.k,
+    required this.v,
+    required this.gate,
+    required this.out,
+    required this.ffnGate,
+    required this.ffnUp,
+    required this.ffnDown,
+  });
+
+  final int ln1, ln2, qNorm, kNorm;
+  final _Matrix q, k, v, gate, out, ffnGate, ffnUp, ffnDown;
+}
+
+/// Whole MaskGIT Depthformer passes on the GPU in one command buffer per pass:
+/// every Q4/Q8 matrix packed into one GPU buffer, every norm/bias/mask/RoPE
+/// vector packed into a small-tensor buffer, and persistent activation and
+/// readback buffers.
+///
+/// The GPU layer encodes one command buffer at a time per process: do not call
+/// methods on this object while another isolate runs a [GpuForward] or
+/// [GpuLinear] (in particular, keep [LiquidCodecStream] on the CPU when
+/// overlapped with [TextModel.forward]'s `meanwhile` callback).
+final class GpuDepthformer {
+  GpuDepthformer._({
+    required this.codebooks,
+    required this.vocabSize,
+    required this.hiddenSize,
+    required this.dModel,
+    required this.intermediateSize,
+    required this.heads,
+    required this.kvHeads,
+    required this.headDim,
+    required this.eps,
+    required this.logitStride,
+    required List<int> owned,
+    required _Matrix projIn,
+    required List<_DepthLayer> layers,
+    required List<_Matrix> headMatrices,
+    required _Buffer small,
+    required int projBiasOff,
+    required int maskRepeatedOff,
+    required int outputNormOff,
+    required int headNormOff,
+    required int ropeOff,
+    required _Buffer hidden,
+    required _Buffer projected,
+    required _Buffer x,
+    required _Buffer a,
+    required _Buffer q,
+    required _Buffer k,
+    required _Buffer v,
+    required _Buffer gate,
+    required _Buffer attnOut,
+    required _Buffer m,
+    required _Buffer g,
+    required _Buffer u,
+    required _Buffer headNormed,
+    required _Buffer logits,
+  }) : _owned = owned,
+       _projIn = projIn,
+       _layers = layers,
+       _heads = headMatrices,
+       _small = small,
+       _projBiasOff = projBiasOff,
+       _maskRepeatedOff = maskRepeatedOff,
+       _outputNormOff = outputNormOff,
+       _headNormOff = headNormOff,
+       _ropeOff = ropeOff,
+       _hidden = hidden,
+       _projected = projected,
+       _x = x,
+       _a = a,
+       _q = q,
+       _k = k,
+       _v = v,
+       _gate = gate,
+       _attnOut = attnOut,
+       _m = m,
+       _g = g,
+       _u = u,
+       _headNormed = headNormed,
+       _logits = logits;
+
+  /// Uploads a Depthformer's weights to the GPU and allocates its scratch
+  /// buffers, or returns null when the GPU is unavailable or cannot hold the
+  /// packed weights.
+  static GpuDepthformer? create({
+    required int codebooks,
+    required int vocabSize,
+    required int hiddenSize,
+    required int dModel,
+    required int intermediateSize,
+    required int heads,
+    required int kvHeads,
+    required int headDim,
+    required double eps,
+    required CachedMatrix projIn,
+    required Float32List projBias,
+    required Float32List maskEmbd,
+    required Float32List outputNorm,
+    required Float32List headNorm,
+    required List<CachedMatrix> headMatrices,
+    required List<GpuDepthformerLayer> layers,
+    required Float32List rope,
+  }) {
+    if (codebooks < 1 ||
+        vocabSize < 1 ||
+        hiddenSize < 32 ||
+        hiddenSize % 32 != 0 ||
+        dModel < 32 ||
+        dModel % 32 != 0 ||
+        intermediateSize < 32 ||
+        intermediateSize % 32 != 0 ||
+        heads <= 0 ||
+        kvHeads <= 0 ||
+        heads % kvHeads != 0 ||
+        headDim <= 0 ||
+        headDim % 4 != 0 ||
+        headDim > 512 ||
+        heads * headDim != dModel ||
+        layers.isEmpty ||
+        headMatrices.length != codebooks ||
+        projBias.length != codebooks * dModel ||
+        maskEmbd.length != dModel ||
+        outputNorm.length != dModel ||
+        headNorm.length != codebooks * dModel ||
+        rope.length != codebooks * headDim) {
+      throw ArgumentError('invalid GPU Depthformer dimensions');
+    }
+    if (_init() != 1) return null;
+
+    int align64(int n) => (n + 63) ~/ 64 * 64;
+    int align16(int n) => (n + 15) ~/ 16 * 16;
+
+    // Measure the packed weight buffer first.
+    var weightBytes = 0;
+    void measure(CachedMatrix m, int rows, int cols) {
+      if (m.format != 'q4' && m.format != 'q8') {
+        throw ArgumentError('cannot multiply ${m.format} matrices on GPU');
+      }
+      if (m.rows != rows || m.cols != cols || cols % 32 != 0) {
+        throw ArgumentError('GPU Depthformer matrix shape differs');
+      }
+      weightBytes = align64(weightBytes + m.qsBytes.length);
+      weightBytes = align64(weightBytes + m.scaleBytes.length);
+    }
+
+    final kvDim = kvHeads * headDim;
+    measure(projIn, codebooks * dModel, hiddenSize);
+    for (final l in layers) {
+      if (l.ln1.length != dModel ||
+          l.ln2.length != dModel ||
+          l.qNorm.length != headDim ||
+          l.kNorm.length != headDim) {
+        throw ArgumentError('GPU Depthformer layer norm shape differs');
+      }
+      measure(l.q, dModel, dModel);
+      measure(l.k, kvDim, dModel);
+      measure(l.v, kvDim, dModel);
+      measure(l.gate, heads, dModel);
+      measure(l.out, dModel, dModel);
+      measure(l.ffnGate, intermediateSize, dModel);
+      measure(l.ffnUp, intermediateSize, dModel);
+      measure(l.ffnDown, dModel, intermediateSize);
+    }
+    for (final head in headMatrices) {
+      measure(head, vocabSize, dModel);
+    }
+    if (weightBytes > _maxBufferLength()) return null;
+
+    final owned = <int>[];
+    try {
+      final wHandle = _Buffer._check(_buffer(weightBytes), weightBytes);
+      owned.add(wHandle);
+      final wView = _contents(wHandle).cast<Uint8>().asTypedList(weightBytes);
+      var wAt = 0;
+      _Matrix packMatrix(CachedMatrix m) {
+        final qsAt = wAt;
+        final qs = m.qsBytes;
+        wView.setAll(qsAt, qs);
+        wAt = align64(qsAt + qs.length);
+        final scalesAt = wAt;
+        final scales = m.scaleBytes;
+        wView.setAll(scalesAt, scales);
+        wAt = align64(scalesAt + scales.length);
+        return _Matrix(
+          m.format == 'q4',
+          wHandle,
+          qsAt,
+          scalesAt,
+          m.rows,
+          m.cols,
+        );
+      }
+
+      final projMatrix = packMatrix(projIn);
+
+      // Pack all small float vectors into one 64-byte-aligned buffer.
+      var smallFloats = 0;
+      final projBiasOff = smallFloats * 4;
+      smallFloats = align16(smallFloats + codebooks * dModel);
+      final maskRepeatedOff = smallFloats * 4;
+      smallFloats = align16(smallFloats + codebooks * dModel);
+      final outputNormOff = smallFloats * 4;
+      smallFloats = align16(smallFloats + dModel);
+      final headNormOff = smallFloats * 4;
+      smallFloats = align16(smallFloats + codebooks * dModel);
+      final ropeOff = smallFloats * 4;
+      smallFloats = align16(smallFloats + codebooks * headDim);
+      final layerOffs = <(int, int, int, int)>[];
+      for (var i = 0; i < layers.length; i++) {
+        final ln1Off = smallFloats * 4;
+        smallFloats = align16(smallFloats + dModel);
+        final ln2Off = smallFloats * 4;
+        smallFloats = align16(smallFloats + dModel);
+        final qNormOff = smallFloats * 4;
+        smallFloats = align16(smallFloats + headDim);
+        final kNormOff = smallFloats * 4;
+        smallFloats = align16(smallFloats + headDim);
+        layerOffs.add((ln1Off, ln2Off, qNormOff, kNormOff));
+      }
+
+      _Buffer alloc(int floats, {bool readback = false}) {
+        final b = _Buffer(floats, readback: readback);
+        owned.add(b.handle);
+        return b;
+      }
+
+      final small = alloc(smallFloats);
+      final sView = small.view;
+      sView.setAll(projBiasOff ~/ 4, projBias);
+      for (var cb = 0; cb < codebooks; cb++) {
+        sView.setAll(maskRepeatedOff ~/ 4 + cb * dModel, maskEmbd);
+      }
+      sView.setAll(outputNormOff ~/ 4, outputNorm);
+      sView.setAll(headNormOff ~/ 4, headNorm);
+      sView.setAll(ropeOff ~/ 4, rope);
+
+      final packedLayers = <_DepthLayer>[];
+      for (var i = 0; i < layers.length; i++) {
+        final l = layers[i];
+        final (ln1Off, ln2Off, qNormOff, kNormOff) = layerOffs[i];
+        sView
+          ..setAll(ln1Off ~/ 4, l.ln1)
+          ..setAll(ln2Off ~/ 4, l.ln2)
+          ..setAll(qNormOff ~/ 4, l.qNorm)
+          ..setAll(kNormOff ~/ 4, l.kNorm);
+        packedLayers.add(
+          _DepthLayer(
+            ln1: ln1Off,
+            ln2: ln2Off,
+            qNorm: qNormOff,
+            kNorm: kNormOff,
+            q: packMatrix(l.q),
+            k: packMatrix(l.k),
+            v: packMatrix(l.v),
+            gate: packMatrix(l.gate),
+            out: packMatrix(l.out),
+            ffnGate: packMatrix(l.ffnGate),
+            ffnUp: packMatrix(l.ffnUp),
+            ffnDown: packMatrix(l.ffnDown),
+          ),
+        );
+      }
+      final packedHeads = [for (final h in headMatrices) packMatrix(h)];
+
+      // Pad each codebook's logit row to 64 bytes so every head matmul writes
+      // to a 64-byte aligned offset regardless of vocabSize.
+      final logitStride = align16(vocabSize);
+      return GpuDepthformer._(
+        codebooks: codebooks,
+        vocabSize: vocabSize,
+        hiddenSize: hiddenSize,
+        dModel: dModel,
+        intermediateSize: intermediateSize,
+        heads: heads,
+        kvHeads: kvHeads,
+        headDim: headDim,
+        eps: eps,
+        logitStride: logitStride,
+        owned: owned,
+        projIn: projMatrix,
+        layers: packedLayers,
+        headMatrices: packedHeads,
+        small: small,
+        projBiasOff: projBiasOff,
+        maskRepeatedOff: maskRepeatedOff,
+        outputNormOff: outputNormOff,
+        headNormOff: headNormOff,
+        ropeOff: ropeOff,
+        hidden: alloc(hiddenSize),
+        projected: alloc(codebooks * dModel, readback: true),
+        x: alloc(codebooks * dModel),
+        a: alloc(codebooks * dModel),
+        q: alloc(codebooks * dModel),
+        k: alloc(codebooks * kvDim),
+        v: alloc(codebooks * kvDim),
+        gate: alloc(codebooks * heads),
+        attnOut: alloc(codebooks * dModel),
+        m: alloc(codebooks * dModel),
+        g: alloc(codebooks * intermediateSize),
+        u: alloc(codebooks * intermediateSize),
+        headNormed: alloc(dModel),
+        logits: alloc(codebooks * logitStride, readback: true),
+      );
+    } on StateError {
+      owned.forEach(_release);
+      return null;
+    } catch (_) {
+      owned.forEach(_release);
+      rethrow;
+    }
+  }
+
+  final int codebooks,
+      vocabSize,
+      hiddenSize,
+      dModel,
+      intermediateSize,
+      heads,
+      kvHeads,
+      headDim,
+      logitStride;
+  final double eps;
+  final List<int> _owned;
+  final _Matrix _projIn;
+  final List<_DepthLayer> _layers;
+  final List<_Matrix> _heads;
+  final _Buffer _small;
+  final int _projBiasOff,
+      _maskRepeatedOff,
+      _outputNormOff,
+      _headNormOff,
+      _ropeOff;
+  final _Buffer _hidden,
+      _projected,
+      _x,
+      _a,
+      _q,
+      _k,
+      _v,
+      _gate,
+      _attnOut,
+      _m,
+      _g,
+      _u,
+      _headNormed,
+      _logits;
+  _Buffer? _capture;
+  bool _disposed = false;
+
+  void _checkOpen() {
+    if (_disposed) throw StateError('the GPU Depthformer is disposed');
+  }
+
+  /// Borrowed view of the last `proj_in + bias` result (`[codebooks, dModel]`).
+  Float32List get projectedView {
+    _checkOpen();
+    return _projected.view;
+  }
+
+  /// Borrowed input buffer (`[codebooks, dModel]`) populated before [runPass].
+  Float32List get inputView {
+    _checkOpen();
+    return _x.view;
+  }
+
+  /// Borrowed logit buffer (`[codebooks, logitStride]`), where codebook `cb`'s
+  /// logits occupy `cb * logitStride .. cb * logitStride + vocabSize`.
+  Float32List get logitsView {
+    _checkOpen();
+    return _logits.view;
+  }
+
+  /// Runs `proj_in(hidden) + bias` in one command buffer into [projectedView].
+  void project(Float32List hidden) {
+    _checkOpen();
+    if (hidden.length != hiddenSize) {
+      throw ArgumentError('invalid Depthformer hidden length');
+    }
+    _hidden.view.setAll(0, hidden);
+    _begin();
+    _projIn.encode(_hidden.handle, _projected.handle, 0, 1);
+    _add(_small.handle, _projBiasOff, _projected.handle, 0, codebooks * dModel);
+    if (_commit(1) != 1) throw StateError('GPU command buffer failed');
+  }
+
+  /// Fuses Pass 0 (`proj_in + bias`, copying to [projectedView], adding
+  /// `mask_embd` to every codebook, all transformer layers, `output_norm`, and
+  /// the requested [rows] heads) into one command buffer.
+  void projectAndRunPass0(Float32List hidden, Iterable<int> rows) {
+    _checkOpen();
+    if (hidden.length != hiddenSize) {
+      throw ArgumentError('invalid Depthformer hidden length');
+    }
+    final selected = _validateRows(rows);
+    _hidden.view.setAll(0, hidden);
+    _begin();
+    _projIn.encode(_hidden.handle, _projected.handle, 0, 1);
+    _add(_small.handle, _projBiasOff, _projected.handle, 0, codebooks * dModel);
+    _copy(_projected.handle, 0, _x.handle, 0, codebooks * dModel);
+    _add(_small.handle, _maskRepeatedOff, _x.handle, 0, codebooks * dModel);
+    _encodePass(selected, capture: false);
+    if (_commit(1) != 1) throw StateError('GPU command buffer failed');
+  }
+
+  /// Runs all transformer layers, `output_norm`, and the requested [rows] heads
+  /// on [inputView] in one command buffer. When [capture] is given, emits owned
+  /// snapshots of `layer.0`..`layer.(L-1)` and `embedding`.
+  void runPass(
+    Iterable<int> rows, {
+    void Function(String, Float32List)? capture,
+  }) {
+    _checkOpen();
+    final selected = _validateRows(rows);
+    final capturing = capture != null;
+    if (capturing && _capture == null) {
+      final buf = _Buffer(
+        (_layers.length + 1) * codebooks * dModel,
+        readback: true,
+      );
+      _owned.add(buf.handle);
+      _capture = buf;
+    }
+    _begin();
+    _encodePass(selected, capture: capturing);
+    if (_commit(1) != 1) throw StateError('GPU command buffer failed');
+    if (capturing) {
+      final cap = _capture!.view;
+      final size = codebooks * dModel;
+      for (var i = 0; i < _layers.length; i++) {
+        capture(
+          'layer.$i',
+          Float32List.fromList(cap.sublist(i * size, (i + 1) * size)),
+        );
+      }
+      final embAt = _layers.length * size;
+      capture(
+        'embedding',
+        Float32List.fromList(cap.sublist(embAt, embAt + size)),
+      );
+    }
+  }
+
+  List<int> _validateRows(Iterable<int> rows) {
+    final out = rows.toList(growable: false);
+    for (final cb in out) {
+      if (cb < 0 || cb >= codebooks) {
+        throw ArgumentError('invalid depth codebook $cb');
+      }
+    }
+    return out;
+  }
+
+  void _encodePass(List<int> rows, {required bool capture}) {
+    final n = codebooks, h = dModel, d = headDim, f = intermediateSize;
+    final kvDim = kvHeads * d;
+    final size = n * h;
+    for (var i = 0; i < _layers.length; i++) {
+      final l = _layers[i];
+      _rmsNorm(_x.handle, 0, _small.handle, l.ln1, _a.handle, 0, n, h, eps, 0);
+      l.q.encode(_a.handle, _q.handle, 0, n);
+      l.k.encode(_a.handle, _k.handle, 0, n);
+      l.v.encode(_a.handle, _v.handle, 0, n);
+      l.gate.encode(_a.handle, _gate.handle, 0, n);
+      _headNormRope(
+        _q.handle,
+        0,
+        h,
+        _small.handle,
+        l.qNorm,
+        _small.handle,
+        _ropeOff,
+        d,
+        heads,
+        d,
+        n,
+        eps,
+      );
+      _headNormRope(
+        _k.handle,
+        0,
+        kvDim,
+        _small.handle,
+        l.kNorm,
+        _small.handle,
+        _ropeOff,
+        d,
+        kvHeads,
+        d,
+        n,
+        eps,
+      );
+      _attentionFull(
+        _q.handle,
+        _k.handle,
+        _v.handle,
+        _gate.handle,
+        _attnOut.handle,
+        n,
+        heads,
+        kvHeads,
+        d,
+      );
+      l.out.encode(_attnOut.handle, _m.handle, 0, n);
+      _add(_m.handle, 0, _x.handle, 0, size);
+      _rmsNorm(_x.handle, 0, _small.handle, l.ln2, _a.handle, 0, n, h, eps, 0);
+      l.ffnGate.encode(_a.handle, _g.handle, 0, n);
+      l.ffnUp.encode(_a.handle, _u.handle, 0, n);
+      _swiglu(_g.handle, _u.handle, n * f);
+      l.ffnDown.encode(_g.handle, _m.handle, 0, n);
+      _add(_m.handle, 0, _x.handle, 0, size);
+      if (capture) {
+        _copy(_x.handle, 0, _capture!.handle, i * size * 4, size);
+      }
+    }
+    _rmsNorm(
+      _x.handle,
+      0,
+      _small.handle,
+      _outputNormOff,
+      _a.handle,
+      0,
+      n,
+      h,
+      eps,
+      0,
+    );
+    if (capture) {
+      _copy(_a.handle, 0, _capture!.handle, _layers.length * size * 4, size);
+    }
+    for (final cb in rows) {
+      _rmsNorm(
+        _a.handle,
+        cb * h * 4,
+        _small.handle,
+        _headNormOff + cb * h * 4,
+        _headNormed.handle,
+        0,
+        1,
+        h,
+        eps,
+        0,
+      );
+      _heads[cb].encode(
+        _headNormed.handle,
+        _logits.handle,
+        cb * logitStride * 4,
+        1,
+      );
+    }
+  }
+
+  /// Releases every GPU buffer. Using this afterwards throws.
+  void dispose() {
+    if (_disposed) return;
+    _disposed = true;
+    _owned.forEach(_release);
+    _owned.clear();
+    _capture = null;
   }
 }

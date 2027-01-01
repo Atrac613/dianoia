@@ -206,6 +206,7 @@ Future<void> main(List<String> args) async {
     q8CachePath: '$dir/language/lfm3-q4.cache',
     gpu: gpu,
   );
+  if (gpu) generator?.useGpu();
   late final SpeechReply reply;
   try {
     lap('model_load_seconds');

@@ -1028,15 +1028,16 @@ LAB_EXPORT void lab_gpu_enc_attention_f16(int64_t q, int64_t keys, int64_t value
   encode_attention(1, q, keys, values, gate, out, position, n, heads, kvHeads, hd, window);
 }
 
-// Bidirectional full attention over all n tokens, ungated, for vision
-// layers. Uses attention.comp while n <= kMaxKeys, then attention_long.comp.
-LAB_EXPORT void lab_gpu_enc_attention_full(int64_t q, int64_t keys, int64_t values, int64_t out,
-                                           int64_t n, int64_t heads, int64_t kvHeads,
+// Bidirectional full attention over all n tokens (with optional per-head
+// gate when gate >= 0), for vision and audio Depthformer layers. Uses
+// attention.comp while n <= kMaxKeys, then attention_long.comp.
+LAB_EXPORT void lab_gpu_enc_attention_full(int64_t q, int64_t keys, int64_t values, int64_t gate,
+                                           int64_t out, int64_t n, int64_t heads, int64_t kvHeads,
                                            int64_t hd) {
   const AttentionParams p = {at(q, 0),
                              at(keys, 0),
                              at(values, 0),
-                             0,
+                             gate >= 0 ? at(gate, 0) : 0,
                              at(out, 0),
                              (uint32_t)n,
                              0u,
@@ -1045,7 +1046,7 @@ LAB_EXPORT void lab_gpu_enc_attention_full(int64_t q, int64_t keys, int64_t valu
                              (uint32_t)(kvHeads * hd),
                              (uint32_t)(heads / kvHeads),
                              (float)(1.0 / sqrt((double)hd)),
-                             0u,
+                             gate >= 0 ? 1u : 0u,
                              1u,
                              0u};
   const VkPipeline kernel = n <= kMaxKeys ? gAttention : gAttentionLong;
