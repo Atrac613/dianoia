@@ -547,6 +547,7 @@ struct AttentionParams {
   float scale;
   uint gated;     // 0: no output gate (the gate buffer is not read)
   uint full;      // 0: causal attention; 1: bidirectional over `position` keys
+  uint n;         // query tokens in this dispatch (used by attention_tiles)
 };
 
 // Causal attention of n tokens whose keys and values are already cached,
@@ -775,20 +776,22 @@ static void attention_long_body(device const float* q, device const T* keys,
 ATTENTION_LONG_KERNEL(attention_long, float)
 ATTENTION_LONG_KERNEL(attention_long_f16, half)
 
-// FlashAttention-style tiled bidirectional full attention for vision layers
-// on Apple7+ GPUs. Each threadgroup handles 32 queries of one head (4 SIMD
+// FlashAttention-style tiled attention (causal or bidirectional, float or
+// half KV cache, optional sliding window and per-head output gate) on
+// Apple7+ GPUs. Each threadgroup handles 32 queries of one head (4 SIMD
 // groups x 8 queries), walking keys and values in tiles of 32 and keeping
 // Q and the running output in registers.
-template <ushort HD>
-kernel void attention_full_tiles(device const float* q [[buffer(0)]],
-                                 device const float* keys [[buffer(1)]],
-                                 device const float* values [[buffer(2)]],
-                                 device float* out [[buffer(3)]],
-                                 constant AttentionParams& p [[buffer(4)]],
-                                 uint2 group [[threadgroup_position_in_grid]],
-                                 ushort tid [[thread_index_in_threadgroup]],
-                                 ushort simd [[simdgroup_index_in_threadgroup]],
-                                 ushort lane [[thread_index_in_simdgroup]]) {
+template <typename T, ushort HD>
+kernel void attention_tiles(device const float* q [[buffer(0)]],
+                            device const T* keys [[buffer(1)]],
+                            device const T* values [[buffer(2)]],
+                            device const float* gate [[buffer(3)]],
+                            device float* out [[buffer(4)]],
+                            constant AttentionParams& p [[buffer(5)]],
+                            uint2 group [[threadgroup_position_in_grid]],
+                            ushort tid [[thread_index_in_threadgroup]],
+                            ushort simd [[simdgroup_index_in_threadgroup]],
+                            ushort lane [[thread_index_in_simdgroup]]) {
   constexpr ushort STRIDE = HD + 4;
   constexpr ushort VECS = HD / 4;
   constexpr ushort TRIPS = 32 * VECS / 128;
@@ -797,13 +800,24 @@ kernel void attention_full_tiles(device const float* q [[buffer(0)]],
   threadgroup float kv_tile[32 * STRIDE];
   threadgroup float s_tile[4 * 256];
   const uint head = group.x;
-  const uint n = p.position;
+  const uint n = p.n;
   const uint q0 = group.y * 32;
   const uint kvo = head / p.group * HD;
   const ulong q_stride = (ulong)p.heads * HD;
   const ulong kv_stride = (ulong)p.kv_dim;
   const ushort row = lane / 4;
   const ushort col_base = (lane % 4) * 8;
+  const uint my_q = q0 + simd * 8 + row;
+  const uint my_pos = p.position + my_q;
+  const uint q_start =
+      p.full ? 0u : (p.window > 0u && my_pos >= p.window ? my_pos - p.window + 1u : 0u);
+  const uint q_end = p.full ? n : (my_pos + 1u);
+
+  const uint q_last = min(q0 + 31u, n - 1u);
+  const uint first_pos = p.position + q0;
+  const uint k_begin =
+      p.full ? 0u : (p.window > 0u && first_pos >= p.window ? first_pos - p.window + 1u : 0u);
+  const uint k_end = p.full ? n : (p.position + q_last + 1u);
 
   // Load 32 pre-scaled Q rows into kv_tile, then into SIMD-group matrices.
   for (ushort i = 0; i < TRIPS; i++) {
@@ -830,15 +844,15 @@ kernel void attention_full_tiles(device const float* q [[buffer(0)]],
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
   threadgroup float* my_s = s_tile + simd * 256;
-  for (uint lo = 0; lo < n; lo += 32) {
-    const uint here = min(32u, n - lo);
+  for (uint lo = k_begin; lo < k_end; lo += 32u) {
+    const uint here = min(32u, k_end - lo);
     for (ushort i = 0; i < TRIPS; i++) {
       const ushort idx = tid + i * 128;
       const ushort r = idx / VECS;
       const ushort c4 = idx % VECS;
       float4 v = float4(0.0f);
       if (r < here) {
-        v = *(device const float4*)(keys + (ulong)(lo + r) * kv_stride + kvo + c4 * 4);
+        v = float4(*(device const vec<T, 4>*)(keys + (ulong)(lo + r) * kv_stride + kvo + c4 * 4));
       }
       *(threadgroup float4*)(kv_tile + r * STRIDE + c4 * 4) = v;
     }
@@ -868,7 +882,7 @@ kernel void attention_full_tiles(device const float* q [[buffer(0)]],
       const ushort c4 = idx % VECS;
       float4 v = float4(0.0f);
       if (r < here) {
-        v = *(device const float4*)(values + (ulong)(lo + r) * kv_stride + kvo + c4 * 4);
+        v = float4(*(device const vec<T, 4>*)(values + (ulong)(lo + r) * kv_stride + kvo + c4 * 4));
       }
       *(threadgroup float4*)(kv_tile + r * STRIDE + c4 * 4) = v;
     }
@@ -877,17 +891,24 @@ kernel void attention_full_tiles(device const float* q [[buffer(0)]],
     float s_val[8];
     float tm = -INFINITY;
     for (ushort j = 0; j < 8; j++) {
-      const float v = (col_base + j < here) ? s_row[j] : -INFINITY;
+      const uint key_idx = lo + col_base + j;
+      const bool ok =
+          (my_q < n) && (col_base + j < here) && (key_idx >= q_start) && (key_idx < q_end);
+      const float v = ok ? s_row[j] : -INFINITY;
       s_val[j] = v;
       tm = max(tm, v);
     }
     tm = max(tm, simd_shuffle_xor(tm, 1));
     tm = max(tm, simd_shuffle_xor(tm, 2));
+    const bool has_any = tm > -INFINITY;
     const float mn = max(m, tm);
-    const float rescale = lo == 0 ? 0.0f : exp(m - mn);
+    const float rescale = (m == -INFINITY) ? 0.0f : (has_any ? exp(m - mn) : 1.0f);
     float ts = 0.0f;
     for (ushort j = 0; j < 8; j++) {
-      const float e = (col_base + j < here) ? exp(s_val[j] - mn) : 0.0f;
+      const uint key_idx = lo + col_base + j;
+      const bool ok =
+          (my_q < n) && (col_base + j < here) && (key_idx >= q_start) && (key_idx < q_end);
+      const float e = ok ? exp(s_val[j] - mn) : 0.0f;
       s_row[j] = e;
       ts += e;
     }
@@ -928,29 +949,31 @@ kernel void attention_full_tiles(device const float* q [[buffer(0)]],
     }
   }
 
-  const uint my_q = q0 + simd * 8 + row;
   if (my_q < n) {
-    const float inv_sum = 1.0f / sum;
+    const float gain =
+        p.gated ? 1.0f / (1.0f + exp(-gate[(ulong)my_q * p.heads + head])) : 1.0f;
+    const float scale_out = gain / sum;
     device float* dst = out + (ulong)my_q * q_stride + (ulong)head * HD;
     for (ushort dc = 0; dc < D_CHUNKS; dc++) {
       const float4 a = float4(o_acc[dc * 8], o_acc[dc * 8 + 1], o_acc[dc * 8 + 2],
                               o_acc[dc * 8 + 3]) *
-                       inv_sum;
+                       scale_out;
       const float4 b = float4(o_acc[dc * 8 + 4], o_acc[dc * 8 + 5], o_acc[dc * 8 + 6],
                               o_acc[dc * 8 + 7]) *
-                       inv_sum;
+                       scale_out;
       *(device float4*)(dst + dc * 32 + col_base) = a;
       *(device float4*)(dst + dc * 32 + col_base + 4) = b;
     }
   }
 }
 
-#define ATTENTION_FULL_TILES(NAME, HD)                                     \
-  typedef decltype(attention_full_tiles<HD>) NAME##_t;                     \
-  template [[host_name(#NAME)]] kernel NAME##_t attention_full_tiles<HD>;
+#define ATTENTION_TILES(NAME, T, HD)                                       \
+  typedef decltype(attention_tiles<T, HD>) NAME##_t;                       \
+  template [[host_name(#NAME)]] kernel NAME##_t attention_tiles<T, HD>;
 
-ATTENTION_FULL_TILES(attention_full_tiles_64, 64)
-ATTENTION_FULL_TILES(attention_full_tiles_128, 128)
+ATTENTION_TILES(attention_tiles_f32_64, float, 64)
+ATTENTION_TILES(attention_tiles_f32_128, float, 128)
+ATTENTION_TILES(attention_tiles_f16_128, half, 128)
 
 struct AttentionSplitParams {
   uint position;  // of token 0
@@ -1210,8 +1233,8 @@ static __unsafe_unretained id<MTLComputePipelineState> gGemvQ8Rows[2], gGemvQ4Ro
 static id<MTLComputePipelineState> gDecodePipelines[4];  // keeps them alive
 static id<MTLComputePipelineState> gGemvQ8, gGemmQ8, gGemvQ4, gGemmQ4, gTouch, gRmsNorm, gHeadNormRope, gConv,
     gAttention, gAttentionSplit, gAttentionMerge, gSwiglu, gCopy, gSteer, gAdd, gAttentionF16,
-    gAttentionSplitF16, gF32ToF16, gAttentionLong, gAttentionLongF16, gAttentionFullTiles64,
-    gAttentionFullTiles128;
+    gAttentionSplitF16, gF32ToF16, gAttentionLong, gAttentionLongF16, gAttentionTilesF32_64,
+    gAttentionTilesF32_128, gAttentionTilesF16_128;
 static double gLastGpuMs;
 static const NSUInteger kRowsPerGroup = 8;
 static const NSUInteger kGemmTokens = 8, kGemmRows = 4;
@@ -1300,8 +1323,9 @@ int64_t lab_gpu_init(void) {
         gGemmQ8Tiles[i] = tiles_pipeline(library, "q8", &kGemmTiles[i]);
         gGemmQ4Tiles[i] = tiles_pipeline(library, "q4", &kGemmTiles[i]);
       }
-      gAttentionFullTiles64 = pipeline(library, @"attention_full_tiles_64");
-      gAttentionFullTiles128 = pipeline(library, @"attention_full_tiles_128");
+      gAttentionTilesF32_64 = pipeline(library, @"attention_tiles_f32_64");
+      gAttentionTilesF32_128 = pipeline(library, @"attention_tiles_f32_128");
+      gAttentionTilesF16_128 = pipeline(library, @"attention_tiles_f16_128");
     }
     gTouch = pipeline(library, @"touch");
     gRmsNorm = pipeline(library, @"rms_norm");
@@ -1805,7 +1829,7 @@ void lab_gpu_enc_conv(int64_t bcx, int64_t weight, int64_t weightOffset, int64_t
 typedef struct {
   uint32_t position, window, heads, hd, kvDim, group;
   float scale;
-  uint32_t gated, full;
+  uint32_t gated, full, n;
 } AttentionParams;
 
 typedef struct {
@@ -1831,7 +1855,25 @@ static void encode_attention(int half, int64_t q, int64_t keys, int64_t values, 
                              (uint32_t)(heads / kvHeads),
                              (float)(1.0 / sqrt((double)hd)),
                              gate >= 0 ? 1u : 0u,
-                             0u};
+                             0u,
+                             (uint32_t)n};
+  const id<MTLComputePipelineState> tiled =
+      gGemmTilesOn && n >= 16 && hd == 128
+          ? (half ? gAttentionTilesF16_128 : gAttentionTilesF32_128)
+          : nil;
+  if (tiled != nil) {
+    [gEnc setComputePipelineState:tiled];
+    [gEnc setBuffer:gTable[q] offset:0 atIndex:0];
+    [gEnc setBuffer:gTable[keys] offset:0 atIndex:1];
+    [gEnc setBuffer:gTable[values] offset:0 atIndex:2];
+    [gEnc setBuffer:gTable[gate >= 0 ? gate : q] offset:0 atIndex:3];
+    [gEnc setBuffer:gTable[out] offset:0 atIndex:4];
+    [gEnc setBytes:&p length:sizeof p atIndex:5];
+    [gEnc dispatchThreadgroups:MTLSizeMake((NSUInteger)heads, ((NSUInteger)n + 31) / 32, 1)
+         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    profiled(kKindAttention);
+    return;
+  }
   // The whole kernel keeps every score of the last token in threadgroup
   // memory, next to 128 bytes of its own; past that, the tiled one.
   const BOOL fits =
@@ -1881,18 +1923,20 @@ void lab_gpu_enc_attention_full(int64_t q, int64_t keys, int64_t values, int64_t
                              (uint32_t)(heads / kvHeads),
                              (float)(1.0 / sqrt((double)hd)),
                              0u,
-                             1u};
+                             1u,
+                             (uint32_t)n};
   const id<MTLComputePipelineState> tiled =
       gGemmTilesOn && n >= 32
-          ? (hd == 64 ? gAttentionFullTiles64 : (hd == 128 ? gAttentionFullTiles128 : nil))
+          ? (hd == 64 ? gAttentionTilesF32_64 : (hd == 128 ? gAttentionTilesF32_128 : nil))
           : nil;
   if (tiled != nil) {
     [gEnc setComputePipelineState:tiled];
     [gEnc setBuffer:gTable[q] offset:0 atIndex:0];
     [gEnc setBuffer:gTable[keys] offset:0 atIndex:1];
     [gEnc setBuffer:gTable[values] offset:0 atIndex:2];
-    [gEnc setBuffer:gTable[out] offset:0 atIndex:3];
-    [gEnc setBytes:&p length:sizeof p atIndex:4];
+    [gEnc setBuffer:gTable[q] offset:0 atIndex:3];
+    [gEnc setBuffer:gTable[out] offset:0 atIndex:4];
+    [gEnc setBytes:&p length:sizeof p atIndex:5];
     [gEnc dispatchThreadgroups:MTLSizeMake((NSUInteger)heads, ((NSUInteger)n + 31) / 32, 1)
          threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     profiled(kKindAttention);
