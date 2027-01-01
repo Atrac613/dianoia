@@ -80,6 +80,56 @@ void main() {
       }, skip: _supported ? false : 'no native kernels for ${Abi.current()}');
     }
   }
+
+  test('halfToDouble matches IEEE 754 across all 65536 bit patterns', () {
+    for (var bits = 0; bits < 65536; bits++) {
+      final actual = halfToDouble(bits);
+      final sign = bits & 0x8000 != 0 ? -1.0 : 1.0;
+      final exp = (bits >> 10) & 0x1f;
+      final mant = bits & 0x3ff;
+      final expected = exp == 0
+          ? sign * mant * 5.960464477539063e-8
+          : exp == 31
+          ? (mant == 0 ? sign * double.infinity : double.nan)
+          : sign * (1 + mant / 1024) * math.pow(2, exp - 15);
+      if (expected.isNaN) {
+        expect(actual.isNaN, isTrue, reason: 'bits=$bits');
+      } else {
+        expect(actual, equals(expected), reason: 'bits=$bits');
+      }
+    }
+  });
+
+  test('addRow matches weightAt bit for bit for Q8 and Q4 matrices', () {
+    NativeKernels.load(null, threads: 2);
+    final rng = math.Random(19);
+    const rows = 5, cols = 64;
+    final w = Float32List.fromList([
+      for (var i = 0; i < rows * cols; i++) rng.nextDouble() * 2 - 1,
+    ]);
+    for (final m in <NativeMatrix>[
+      NativeQ8Matrix.quantize(w, rows, cols),
+      NativeQ4Matrix.quantize(w, rows, cols),
+    ]) {
+      addTearDown(m.free);
+      final out = Float32List(rows * cols + 7);
+      final expected = Float32List(rows * cols + 7);
+      for (var i = 0; i < out.length; i++) {
+        out[i] = expected[i] = (i % 11 - 5) * 0.25;
+      }
+      for (var r = 0; r < rows; r++) {
+        m.addRow(r, out, 3 + r * cols);
+        for (var c = 0; c < cols; c++) {
+          expected[3 + r * cols + c] += m.weightAt(r, c);
+        }
+      }
+      expect(
+        Uint32List.sublistView(out),
+        orderedEquals(Uint32List.sublistView(expected)),
+        reason: m.format,
+      );
+    }
+  }, skip: _supported ? false : 'no native kernels for ${Abi.current()}');
 }
 
 double _f32(double x) => (Float32List(1)..[0] = x)[0];

@@ -27,7 +27,6 @@ library;
 import 'dart:convert';
 import 'dart:ffi';
 import 'dart:io';
-import 'dart:math' as math;
 import 'dart:typed_data';
 
 @Native<
@@ -1452,6 +1451,9 @@ abstract interface class NativeMatrix implements CachedMatrix {
 
   /// The weight the kernel uses at (r, c), for tests.
   double weightAt(int r, int c);
+
+  /// Adds row [r], dequantized, into [out] starting at [offset].
+  void addRow(int r, Float32List out, [int offset = 0]);
 }
 
 /// A row-major [rows, cols] matrix quantized to Q8 in native memory.
@@ -1583,6 +1585,20 @@ final class NativeQ8Matrix implements NativeMatrix {
       out[offset + c] = _qs[start + c] * _scales[(start + c) >> 5];
     }
   }
+
+  @override
+  void addRow(int r, Float32List out, [int offset = 0]) {
+    final blocks = cols >> 5;
+    final baseBlock = (r * cols) >> 5;
+    for (var b = 0; b < blocks; b++) {
+      final scale = _scales[baseBlock + b];
+      final qBase = (baseBlock + b) << 5;
+      final oBase = offset + (b << 5);
+      for (var k = 0; k < 32; k++) {
+        out[oBase + k] += _qs[qBase + k] * scale;
+      }
+    }
+  }
 }
 
 /// A row-major [rows, cols] matrix in Q4 (Q4_0) in native memory.
@@ -1699,7 +1715,58 @@ final class NativeQ4Matrix implements NativeMatrix {
     final q = k < 16 ? byte & 15 : byte >> 4;
     return halfToDouble(_scales[block]) * (q - 8);
   }
+
+  @override
+  void addRow(int r, Float32List out, [int offset = 0]) {
+    final blocks = cols >> 5;
+    final baseBlock = (r * cols) >> 5;
+    for (var b = 0; b < blocks; b++) {
+      final block = baseBlock + b;
+      final scale = halfToDouble(_scales[block]);
+      final qBase = block << 4;
+      final oBase = offset + (b << 5);
+      for (var k = 0; k < 16; k++) {
+        final byte = _qs[qBase + k];
+        out[oBase + k] += scale * ((byte & 15) - 8);
+        out[oBase + 16 + k] += scale * ((byte >> 4) - 8);
+      }
+    }
+  }
 }
+
+const _halfPow2 = <double>[
+  0.0,
+  6.103515625e-5, // 2^-14
+  1.220703125e-4,
+  2.44140625e-4,
+  4.8828125e-4,
+  9.765625e-4,
+  1.953125e-3,
+  3.90625e-3,
+  7.8125e-3,
+  1.5625e-2,
+  3.125e-2,
+  6.25e-2,
+  1.25e-1,
+  2.5e-1,
+  5.0e-1,
+  1.0, // 2^0
+  2.0,
+  4.0,
+  8.0,
+  16.0,
+  32.0,
+  64.0,
+  128.0,
+  256.0,
+  512.0,
+  1024.0,
+  2048.0,
+  4096.0,
+  8192.0,
+  16384.0,
+  32768.0, // 2^15
+];
 
 /// An IEEE half-precision bit pattern as a double.
 double halfToDouble(int bits) {
@@ -1710,5 +1777,5 @@ double halfToDouble(int bits) {
   if (exponent == 31) {
     return mantissa == 0 ? sign * double.infinity : double.nan;
   }
-  return sign * (1 + mantissa / 1024) * math.pow(2, exponent - 15);
+  return sign * (1 + mantissa / 1024) * _halfPow2[exponent];
 }

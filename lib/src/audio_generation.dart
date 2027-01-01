@@ -28,6 +28,19 @@ final class _Matrix {
 
   double at(int row, int col) =>
       native?.weightAt(row, col) ?? values![row * cols + col];
+
+  void addRow(int row, Float32List dst, [int offset = 0]) {
+    final m = native;
+    if (m != null) {
+      m.addRow(row, dst, offset);
+      return;
+    }
+    final v = values!;
+    final base = row * cols;
+    for (var j = 0; j < cols; j++) {
+      dst[offset + j] += v[base + j];
+    }
+  }
 }
 
 final class _Graph {
@@ -42,10 +55,11 @@ final class _Graph {
     this.kernel,
     this.sandwich,
     this.window,
-  );
+  ) : rope = Rope(const RopeSpec(1000000, 1), d);
   final String prefix;
   final int h, f, heads, kvHeads, d, layers, kernel, window;
   final bool sandwich;
+  final Rope rope;
   bool conv(int i) => prefix.contains('.wav.') && ![2, 4, 6].contains(i);
   Map<String, List<int>> get shapes {
     final out = <String, List<int>>{
@@ -362,6 +376,11 @@ final class Lfm3AudioGenerator {
   }
 
   Float32List _norm(Float32List x, Float32List w, int h) {
+    if (NativeKernels.isLoaded &&
+        NativeKernels.instance.visionPatchNorm &&
+        w.length == h) {
+      return nativeVisionRmsNorm(x, w, 1e-5);
+    }
     final out = Float32List(x.length);
     for (var at = 0; at < x.length; at += h) {
       rmsNorm(x, w, out, at, at, h, 1e-5);
@@ -370,6 +389,10 @@ final class Lfm3AudioGenerator {
   }
 
   static void _add(Float32List x, Float32List y) {
+    if (NativeKernels.isLoaded && NativeKernels.instance.visionAdd) {
+      nativeVisionAdd(x, y);
+      return;
+    }
     for (var i = 0; i < x.length; i++) {
       x[i] += y[i];
     }
@@ -425,7 +448,7 @@ final class Lfm3AudioGenerator {
         );
         final v = _linear('${p}attn_v', a, n);
         final kv = g.kvHeads * g.d;
-        final rope = Rope(const RopeSpec(1000000, 1), g.d);
+        final rope = g.rope;
         for (var t = 0; t < n; t++) {
           rope.setPosition((state?.position ?? 0) + t);
           for (var h = 0; h < g.heads; h++) {
@@ -436,45 +459,91 @@ final class Lfm3AudioGenerator {
           }
         }
         final prefix = (s?.keys.length ?? 0) ~/ kv;
-        final keys = Float32List(prefix * kv + k.length)
-          ..setAll(0, s?.keys ?? const [])
-          ..setAll(prefix * kv, k);
-        final vals = Float32List(prefix * kv + v.length)
-          ..setAll(0, s?.values ?? const [])
-          ..setAll(prefix * kv, v);
+        final keys = prefix == 0
+            ? k
+            : (Float32List(prefix * kv + k.length)
+                ..setAll(0, s!.keys)
+                ..setAll(prefix * kv, k));
+        final vals = prefix == 0
+            ? v
+            : (Float32List(prefix * kv + v.length)
+                ..setAll(0, s!.values)
+                ..setAll(prefix * kv, v));
         final gate = _linear('${p}attn_gate', a, n);
-        final attention = Float32List(n * g.h),
-            scores = Float32List(prefix + n);
-        for (var t = 0; t < n; t++) {
-          final end = g.window == 0 ? n - 1 : prefix + t;
-          final begin = g.window == 0 ? 0 : math.max(0, end - g.window + 1);
-          for (var h = 0; h < g.heads; h++) {
-            final kh = h ~/ (g.heads ~/ g.kvHeads);
-            var maximum = double.negativeInfinity;
-            for (var pos = begin; pos <= end; pos++) {
-              var dot = 0.0;
-              for (var j = 0; j < g.d; j++) {
-                dot += q[t * g.h + h * g.d + j] * keys[pos * kv + kh * g.d + j];
+        final attention = Float32List(n * g.h);
+        if (NativeKernels.isLoaded &&
+            NativeKernels.instance.attention &&
+            g.d % 4 == 0) {
+          if (g.window == 0) {
+            nativeFullAttention(
+              q,
+              keys,
+              vals,
+              attention,
+              n: n,
+              heads: g.heads,
+              kvHeads: g.kvHeads,
+              headDim: g.d,
+              scale: 1 / math.sqrt(g.d),
+            );
+            for (var t = 0; t < n; t++) {
+              for (var h = 0; h < g.heads; h++) {
+                final gain = 1 / (1 + math.exp(-gate[t * g.heads + h]));
+                final base = t * g.h + h * g.d;
+                for (var j = 0; j < g.d; j++) {
+                  attention[base + j] *= gain;
+                }
               }
-              scores[pos] = dot / math.sqrt(g.d);
-              maximum = math.max(maximum, scores[pos]);
             }
-            var total = 0.0;
-            for (var pos = begin; pos <= end; pos++) {
-              scores[pos] = math.exp(scores[pos] - maximum);
-              total += scores[pos];
-            }
-            for (var pos = begin; pos <= end; pos++) {
-              scores[pos] /= total;
-            }
-            final gain = 1 / (1 + math.exp(-gate[t * g.heads + h]));
-            for (var j = 0; j < g.d; j++) {
-              var sum = 0.0;
+          } else {
+            nativeAttention(
+              q,
+              keys,
+              vals,
+              gate,
+              attention,
+              n: n,
+              position: prefix,
+              heads: g.heads,
+              kvHeads: g.kvHeads,
+              headDim: g.d,
+              window: g.window,
+            );
+          }
+        } else {
+          final scores = Float32List(prefix + n);
+          for (var t = 0; t < n; t++) {
+            final end = g.window == 0 ? n - 1 : prefix + t;
+            final begin = g.window == 0 ? 0 : math.max(0, end - g.window + 1);
+            for (var h = 0; h < g.heads; h++) {
+              final kh = h ~/ (g.heads ~/ g.kvHeads);
+              var maximum = double.negativeInfinity;
               for (var pos = begin; pos <= end; pos++) {
-                sum += scores[pos] * vals[pos * kv + kh * g.d + j];
+                var dot = 0.0;
+                for (var j = 0; j < g.d; j++) {
+                  dot +=
+                      q[t * g.h + h * g.d + j] * keys[pos * kv + kh * g.d + j];
+                }
+                scores[pos] = dot / math.sqrt(g.d);
+                maximum = math.max(maximum, scores[pos]);
               }
-              attention[t * g.h + h * g.d + j] = sum;
-              attention[t * g.h + h * g.d + j] *= gain;
+              var total = 0.0;
+              for (var pos = begin; pos <= end; pos++) {
+                scores[pos] = math.exp(scores[pos] - maximum);
+                total += scores[pos];
+              }
+              for (var pos = begin; pos <= end; pos++) {
+                scores[pos] /= total;
+              }
+              final gain = 1 / (1 + math.exp(-gate[t * g.heads + h]));
+              for (var j = 0; j < g.d; j++) {
+                var sum = 0.0;
+                for (var pos = begin; pos <= end; pos++) {
+                  sum += scores[pos] * vals[pos * kv + kh * g.d + j];
+                }
+                attention[t * g.h + h * g.d + j] = sum;
+                attention[t * g.h + h * g.d + j] *= gain;
+              }
             }
           }
         }
@@ -492,9 +561,13 @@ final class Lfm3AudioGenerator {
       final b = _norm(x, _floats['${p}ln2.weight']!, g.h);
       final gate = _linear('${p}ffn_gate', b, n),
           up = _linear('${p}ffn_up', b, n);
-      for (var i = 0; i < gate.length; i++) {
-        gate[i] = gate[i] / (1 + math.exp(-gate[i]));
-        gate[i] *= up[i];
+      if (NativeKernels.isLoaded && NativeKernels.instance.visionOps) {
+        nativeVisionSilu(gate, up);
+      } else {
+        for (var i = 0; i < gate.length; i++) {
+          gate[i] = gate[i] / (1 + math.exp(-gate[i]));
+          gate[i] *= up[i];
+        }
       }
       var ff = _linear('${p}ffn_down', gate, n);
       if (g.sandwich) ff = _norm(ff, _floats['${p}ffn_post_norm.weight']!, g.h);
@@ -526,13 +599,35 @@ final class Lfm3AudioGenerator {
     if (rows.any((cb) => cb < 0 || cb >= codebooks)) {
       throw ArgumentError('invalid depth codebooks');
     }
+    final projected = _linear('a.gen.code.proj_in', hidden, 1, bias: true);
+    return _depthLogitsProjected(
+      projected,
+      codes,
+      rows,
+      copyInput: false,
+      capture: capture,
+    );
+  }
+
+  Float32List _depthLogitsProjected(
+    Float32List projected,
+    List<int> codes,
+    Iterable<int> rows, {
+    required bool copyInput,
+    void Function(String, Float32List)? capture,
+  }) {
     final h = _depth.h;
-    final input = _linear('a.gen.code.proj_in', hidden, 1, bias: true);
+    final input = copyInput ? Float32List.fromList(projected) : projected;
+    final mask = _floats['a.gen.code.mask_embd']!;
     for (var cb = 0; cb < codebooks; cb++) {
-      for (var j = 0; j < h; j++) {
-        input[cb * h + j] += codes[cb] < 0
-            ? _floats['a.gen.code.mask_embd']![j]
-            : _heads[cb].at(codes[cb], j);
+      final code = codes[cb];
+      if (code < 0) {
+        final base = cb * h;
+        for (var j = 0; j < h; j++) {
+          input[base + j] += mask[j];
+        }
+      } else {
+        _heads[cb].addRow(code, input, cb * h);
       }
     }
     capture?.call('input', Float32List.fromList(input));
@@ -563,9 +658,7 @@ final class Lfm3AudioGenerator {
     final out = Float32List(hiddenSize),
         m = _matrices['a.gen.code.out_embd.weight']!;
     for (var cb = 0; cb < codebooks; cb++) {
-      for (var j = 0; j < hiddenSize; j++) {
-        out[j] += m.at(cb * vocabSize + codes[cb], j);
-      }
+      m.addRow(cb * vocabSize + codes[cb], out);
     }
     return out;
   }
@@ -621,12 +714,22 @@ final class Lfm3AudioGenerator {
         repetitionPenalty < 1) {
       throw ArgumentError('invalid audio sampling options');
     }
+    _open();
+    if (hidden.length != hiddenSize || hidden.any((x) => !x.isFinite)) {
+      throw ArgumentError('invalid depth input');
+    }
     final order = List.generate(codebooks, (i) => i)..shuffle(random);
     final codes = List.filled(codebooks, -1);
+    final projected = _linear('a.gen.code.proj_in', hidden, 1, bias: true);
     for (var pass = 0; pass < 3; pass++) {
       // Each pass samples four codebooks: only their heads are needed.
-      final sampled = order.skip(pass * 4).take(4).toList();
-      final logits = depthLogits(hidden, codes, only: sampled);
+      final sampled = order.sublist(pass * 4, pass * 4 + 4);
+      final logits = _depthLogitsProjected(
+        projected,
+        codes,
+        sampled,
+        copyInput: pass < 2,
+      );
       for (final cb in sampled) {
         codes[cb] = _sampleCodebook(
           logits,
@@ -658,7 +761,8 @@ final class Lfm3AudioGenerator {
     double repetitionPenalty,
   ) {
     final n = vocabSize;
-    final seen = Uint8List(n);
+    final seen = _seen.length == n ? _seen : (_seen = Uint8List(n));
+    seen.fillRange(0, n, 0);
     for (final frame in history) {
       seen[frame[cb]] = 1;
     }
@@ -682,7 +786,9 @@ final class Lfm3AudioGenerator {
     }
     final order = _order(scores);
     final limit = math.min(topK, n), maxScore = scores[order[0]];
-    final probs = Float64List(limit);
+    final probs = _probs.length >= limit
+        ? _probs
+        : (_probs = Float64List(limit));
     var total = 0.0;
     for (var i = 0; i < limit; i++) {
       probs[i] = math.exp((scores[order[i]] - maxScore) / temperature);
@@ -699,20 +805,26 @@ final class Lfm3AudioGenerator {
   }
 
   Float64List _scores = Float64List(0);
+  Float64List _probs = Float64List(0);
+  Uint8List _seen = Uint8List(0);
+  Int64List _keys = Int64List(0), _keys2 = Int64List(0);
+  Int32List _codes = Int32List(0), _codes2 = Int32List(0);
 
   /// The codes of [scores] from the highest score to the lowest, ties by
   /// the lower code.
-  static Int32List _order(Float64List scores) {
+  Int32List _order(Float64List scores) {
     final n = scores.length;
-    final bits = Int64List.view(Float64List.fromList(scores).buffer);
-    var keys = Int64List(n), codes = Int32List(n);
+    final bits = Int64List.view(scores.buffer, scores.offsetInBytes, n);
+    var keys = _keys.length == n ? _keys : (_keys = Int64List(n));
+    var codes = _codes.length == n ? _codes : (_codes = Int32List(n));
+    var keys2 = _keys2.length == n ? _keys2 : (_keys2 = Int64List(n));
+    var codes2 = _codes2.length == n ? _codes2 : (_codes2 = Int32List(n));
     for (var v = 0; v < n; v++) {
       final b = bits[v];
       // double.compareTo's total order as signed integers, then reversed.
       keys[v] = ~(b >= 0 ? b : b ^ 0x7FFFFFFFFFFFFFFF);
       codes[v] = v;
     }
-    var keys2 = Int64List(n), codes2 = Int32List(n);
     for (var width = 1; width < n; width *= 2) {
       for (var lo = 0; lo < n; lo += 2 * width) {
         final mid = math.min(lo + width, n), hi = math.min(lo + 2 * width, n);
@@ -883,18 +995,26 @@ final class _InverseRealFft {
     : window = Float32List.fromList([
         for (var i = 0; i < n; i++) 0.5 - 0.5 * math.cos(2 * math.pi * i / n),
       ]),
-      cos = [for (var i = 0; i < n; i++) math.cos(2 * math.pi * i / n)],
-      sin = [for (var i = 0; i < n; i++) math.sin(2 * math.pi * i / n)];
+      cos = Float64List.fromList([
+        for (var i = 0; i < n; i++) math.cos(2 * math.pi * i / n),
+      ]),
+      sin = Float64List.fromList([
+        for (var i = 0; i < n; i++) math.sin(2 * math.pi * i / n),
+      ]),
+      _r = Float64List(n),
+      _im = Float64List(n),
+      _outR = Float64List(n),
+      _outI = Float64List(n),
+      _f = Float32List(3),
+      _frame = Float32List(n);
   final int n;
   final Float32List window;
-  final List<double> cos, sin;
+  final Float64List cos, sin;
+  final Float64List _r, _im, _outR, _outI;
+  final Float32List _f, _frame;
   Float32List polarToFrame(Float32List polar) {
     final bins = n ~/ 2 + 1;
-    final r = Float64List(n),
-        im = Float64List(n),
-        outR = Float64List(n),
-        outI = Float64List(n);
-    final f = Float32List(3);
+    final r = _r, im = _im, outR = _outR, outI = _outI, f = _f;
     for (var k = 0; k < bins; k++) {
       f[0] = math.exp(polar[k]);
       f[1] = f[0] * math.cos(polar[bins + k]);
@@ -950,8 +1070,10 @@ final class _InverseRealFft {
     }
 
     fft(0, 1, n, 0);
-    return Float32List.fromList([
-      for (var i = 0; i < n; i++) outR[i] / n * window[i],
-    ]);
+    final invN = 1.0 / n;
+    for (var i = 0; i < n; i++) {
+      _frame[i] = outR[i] * invN * window[i];
+    }
+    return _frame;
   }
 }
