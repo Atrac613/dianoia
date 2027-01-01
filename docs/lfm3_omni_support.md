@@ -153,12 +153,14 @@ dart run tool/audio_q4_converse.dart build/omni-reference out-dir q1.f32 q2.f32 
 installed `OmniGgufSpec` bundle has the same layout and works with the same
 commands.
 
-The audio encoder runs the downsampler's stride-2 convolutions and
-sliding-window attention in C. On Apple platforms Accelerate computes the
+The audio encoder runs the downsampler's stride-2 convolutions,
+sliding-window attention, RMSNorm, residual addition, SiLU, projector
+LayerNorm and GELU in C. On Apple platforms Accelerate computes the
 1×1 downsampling convolutions directly in the feature map's channel-major
 layout. With `--gpu`, Omni
 clip and soundtrack encoding and batch transcription also run their
-quantized linear products on the GPU. Chunked transcription and live
+quantized linear products (grouped Q/K/V and fused feed-forward blocks) on
+the GPU. Chunked transcription and live
 recording keep the linear products on the CPU to avoid dispatch overhead
 on short chunks.
 

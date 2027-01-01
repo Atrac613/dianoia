@@ -97,6 +97,11 @@ final class Lfm3AudioEncoder {
       for (final e in _matrices.entries) {
         gpu.upload(e.key, e.value);
       }
+      for (final e in _floats.entries) {
+        if (e.key.endsWith('.ln2.weight')) {
+          gpu.uploadVector(e.key, e.value);
+        }
+      }
     } catch (_) {
       gpu.dispose();
       rethrow;
@@ -154,22 +159,48 @@ final class Lfm3AudioEncoder {
           ? _conv(a, p, n, states?[layer])
           : _attention(a, p, n, states?[layer], position);
       _add(x, mixer);
-      final b = _norm(x, '${p}ln2.weight', h);
-      final gate = _linear('${p}ffn_gate', b, n);
-      final up = _linear('${p}ffn_up', b, n);
-      for (var i = 0; i < gate.length; i++) {
-        gate[i] = gate[i] / (1 + math.exp(-gate[i]));
-        gate[i] *= up[i];
+      final ffn = _gpu?.tryVisionFfn(
+        norm: '${p}ln2.weight',
+        w1: '${p}ffn_gate.weight',
+        w3: '${p}ffn_up.weight',
+        w2: '${p}ffn_down.weight',
+        xs: x,
+        n: n,
+        eps: c.normEps,
+      );
+      if (ffn != null) {
+        _add(x, ffn);
+      } else {
+        final b = _norm(x, '${p}ln2.weight', h);
+        final pair = _gpu?.tryApplyGroup(
+          ['${p}ffn_gate.weight', '${p}ffn_up.weight'],
+          b,
+          n,
+        );
+        final gate = pair?[0] ?? _linear('${p}ffn_gate', b, n);
+        final up = pair?[1] ?? _linear('${p}ffn_up', b, n);
+        if (NativeKernels.isLoaded && NativeKernels.instance.visionOps) {
+          nativeVisionSilu(gate, up);
+        } else {
+          for (var i = 0; i < gate.length; i++) {
+            gate[i] = gate[i] / (1 + math.exp(-gate[i]));
+            gate[i] *= up[i];
+          }
+        }
+        _add(x, _linearView('${p}ffn_down', gate, n));
       }
-      _add(x, _linear('${p}ffn_down', gate, n));
       emit('layer.$layer', x);
     }
     x = _norm(x, 'a.post_ln.weight', h);
     emit('embedding', x);
     x = _layerNorm(x, h);
     x = _linear('mm.a.mlp.1', x, n, bias: true);
-    for (var i = 0; i < x.length; i++) {
-      x[i] = 0.5 * x[i] * (1 + _erf(x[i] / math.sqrt2));
+    if (NativeKernels.isLoaded && NativeKernels.instance.visionProjector) {
+      nativeVisionGelu(x);
+    } else {
+      for (var i = 0; i < x.length; i++) {
+        x[i] = 0.5 * x[i] * (1 + _erf(x[i] / math.sqrt2));
+      }
     }
     x = _linear('mm.a.mlp.3', x, n, bias: true);
     emit('projected', x);
@@ -194,6 +225,12 @@ final class Lfm3AudioEncoder {
     _floats.clear();
   }
 
+  Float32List _linearView(String name, Float32List x, int n) {
+    final gpu = _gpu;
+    if (gpu != null) return gpu.applyView('$name.weight', x, n);
+    return _linear(name, x, n);
+  }
+
   Float32List _linear(String name, Float32List x, int n, {bool bias = false}) {
     final key = '$name.weight';
     final matrix = _matrices[key]!;
@@ -213,16 +250,20 @@ final class Lfm3AudioEncoder {
   }
 
   Float32List _norm(Float32List x, String name, int width) {
+    final weight = _floats[name]!;
+    if (NativeKernels.isLoaded && NativeKernels.instance.visionPatchNorm) {
+      return nativeVisionRmsNorm(x, weight, config.normEps);
+    }
     final out = Float32List(x.length);
     for (var offset = 0; offset < x.length; offset += width) {
-      rmsNorm(x, _floats[name]!, out, offset, offset, width, config.normEps);
+      rmsNorm(x, weight, out, offset, offset, width, config.normEps);
     }
     return out;
   }
 
   Float32List _conv(Float32List a, String p, int n, _AudioLayerState? state) {
     final h = config.hiddenSize;
-    final bcx = _linear('${p}conv_pw1', a, n);
+    final bcx = _linearView('${p}conv_pw1', a, n);
     final z = Float32List(n * h);
     for (var t = 0; t < n; t++) {
       for (var ch = 0; ch < h; ch++) {
@@ -246,7 +287,7 @@ final class Lfm3AudioEncoder {
         mixed[t * h + ch] *= bcx[t * 3 * h + h + ch];
       }
     }
-    final result = _linear('${p}conv_pw2', mixed, n);
+    final result = _linearView('${p}conv_pw2', mixed, n);
     if (state != null) {
       final combined = Float32List(2 * h + z.length)
         ..setAll(0, state.conv)
@@ -265,9 +306,22 @@ final class Lfm3AudioEncoder {
   ) {
     final c = config, h = c.hiddenSize, d = c.headDim;
     final kv = c.numKvHeads * d;
-    final q = _norm(_linear('${p}attn_q', a, n), '${p}attn_q_norm.weight', d);
-    final k = _norm(_linear('${p}attn_k', a, n), '${p}attn_k_norm.weight', d);
-    final v = _linear('${p}attn_v', a, n);
+    final qkv = _gpu?.tryApplyGroup(
+      ['${p}attn_q.weight', '${p}attn_k.weight', '${p}attn_v.weight'],
+      a,
+      n,
+    );
+    final q = _norm(
+      qkv?[0] ?? _linear('${p}attn_q', a, n),
+      '${p}attn_q_norm.weight',
+      d,
+    );
+    final k = _norm(
+      qkv?[1] ?? _linear('${p}attn_k', a, n),
+      '${p}attn_k_norm.weight',
+      d,
+    );
+    final v = qkv?[2] ?? _linear('${p}attn_v', a, n);
     final rope = Rope(const RopeSpec(Lfm3AudioEncoderConfig.ropeTheta, 1), d);
     for (var t = 0; t < n; t++) {
       rope.setPosition(position + t);
@@ -307,7 +361,7 @@ final class Lfm3AudioEncoder {
     } else {
       _dartAttention(q, keys, values, output, n, prefix);
     }
-    final result = _linear('${p}attn_out', output, n);
+    final result = _linearView('${p}attn_out', output, n);
     if (state != null) {
       final keep = math.min(c.window - 1, prefix + n) * kv;
       state.keys = keys.sublist(keys.length - keep);
@@ -467,8 +521,11 @@ final class Lfm3AudioEncoder {
   }
 
   Float32List _layerNorm(Float32List x, int width) {
-    final result = Float32List(x.length);
     final w = _floats['mm.a.mlp.0.weight']!, b = _floats['mm.a.mlp.0.bias']!;
+    if (NativeKernels.isLoaded && NativeKernels.instance.visionProjector) {
+      return nativeVisionLayerNorm(x, w, b, 1e-5);
+    }
+    final result = Float32List(x.length);
     for (var offset = 0; offset < x.length; offset += width) {
       var mean = 0.0;
       for (var j = 0; j < width; j++) {
@@ -489,6 +546,10 @@ final class Lfm3AudioEncoder {
   }
 
   static void _add(Float32List x, Float32List y) {
+    if (NativeKernels.isLoaded && NativeKernels.instance.visionAdd) {
+      nativeVisionAdd(x, y);
+      return;
+    }
     for (var i = 0; i < x.length; i++) {
       x[i] += y[i];
     }
