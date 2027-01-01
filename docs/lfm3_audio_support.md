@@ -5,8 +5,9 @@
 The research path now transcribes a complete audio clip with the official
 **Q4_0 language GGUF and Q4_0 audio mmproj GGUF**. It includes the log-mel
 frontend, LFM2 encoder, projector, ASR prompt expansion and greedy text decoding.
-CPU and Metal language inference have been exercised; the audio encoder always
-runs on the CPU. Chunked PCM input can prefill the language model before the
+CPU and Metal language inference have been exercised; batch audio encoding can
+also run its quantized linear products and feed-forward blocks on the GPU,
+while streaming keeps them on the CPU. Chunked PCM input can prefill the language model before the
 recording finishes; ordinary ASR output starts after finalization. English
 LiveASR is a separate mode that emits text during recording. This is
 not yet a stable public audio inference API. A native English voice

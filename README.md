@@ -23,8 +23,8 @@ Text-to-speech is part of the app API: `AudioSynthesizer.load` opens an
 installed LFM3-Audio or LFM3-Omni bundle and `synthesize` returns mono 24 kHz
 PCM. Experimental [audio inference](docs/lfm3_audio_support.md) beyond speech
 synthesis (transcription, live transcription and voice conversation) is
-available through research tools, `lab.dart` and the Flutter example, with a
-CPU audio encoder and CPU/Metal language inference. Audio model installation is
+available through research tools, `lab.dart` and the Flutter example, with
+native CPU/GPU audio encoding and CPU/Metal language inference. Audio model installation is
 available through `ModelStore`. An
 [LFM3-Omni-2B Q4_0 research path](docs/lfm3_omni_support.md) reuses the vision
 and audio implementations for image questions, transcription, speech synthesis
