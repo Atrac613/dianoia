@@ -1,3 +1,43 @@
+## 0.7.4
+
+- Metal causal prefill attention on Apple7+ GPUs now shares the SIMD-group
+  matrix FlashAttention kernel (`attention_tiles<T, HD>`, 32 queries by 32
+  keys, toggled with `setMatrixChunks`) with vision full attention, covering
+  both `f32` and `f16` KV caches (`head_dim` 128 when `n >= 16`), sliding
+  windows and optional per-head output gates. On an M2 Max, Qwen3-0.6B Q8
+  (`f16` KV) prefill drops from 5,448 ms to 2,799 ms at 4,096 tokens
+  (1.95 times as fast) and from 21,654 ms to 8,809 ms at 8,192 tokens
+  (2.46 times); Qwen3-1.7B Q8 drops from 6,326 ms to 4,487 ms at 4,096
+  tokens (1.41 times) and from 23,110 ms to 12,648 ms at 8,192 tokens
+  (1.83 times), matching the reference within a relative L2 of 9.4e-4
+  (1.5e-6 on LFM3 `f32` gated sliding-window attention).
+- Speech generation's Depthformer (`Lfm3AudioGenerator.useGpu()`, enabled
+  automatically by `AudioSynthesizer.load` when the language model runs on
+  the GPU and by the `--gpu` audio/omni CLI tools) now runs each MaskGIT
+  pass in one GPU command buffer (`GpuDepthformer`, packing its Q4 weights
+  into one ~47 MB buffer and fusing Pass 0's `proj_in`, bias and mask
+  embedding, on Metal and Vulkan via gated `lab_gpu_enc_attention_full`).
+  LiquidCodec and `feedback` stay on the CPU so codec decoding keeps
+  overlapping with `TextModel.forward` via `meanwhile`. On an M2 Max with
+  LFM3-Audio-2B Q4, `sampleFrame` drops from 34.97 ms (CPU float32) and
+  18.67 ms (CPU int8) to 5.65 ms (6.19 times vs float32, 3.31 times vs int8,
+  relative L2 1.71e-6 vs CPU float32 with 12/12 top-1 agreement), and
+  end-to-end TTS runs at 12.43 ms a frame (6.44 times real time; 6.59 times
+  on LFM3-Omni-2B Q4).
+- Vision encoding on GPU now runs 2D gated depthwise spatial convolution
+  (`vision_conv` / `lab_gpu_enc_vision_conv`, Metal and Vulkan), float32
+  patch projection (`lab_gpu_enc_matmul_f32`, SIMD-group tiled on Apple7+
+  Metal and Vulkan `gemm_f32.comp`) and `embedding_norm` on the GPU,
+  keeping the residual stream, RoPE table and raster-to-token indices
+  resident on the GPU across all layers (`GpuLinear.tryVisionLayers` runs
+  patchifier, embedding norm and all 14 layers in one command buffer for
+  `encode`; `GpuLinear.startVisionLayers` / `GpuVisionRunner` runs one
+  command buffer per stage for `encodeAsync` and `capture`). On an M2 Max
+  with LFM3-Omni-2B Q4, 256-token image encoding drops from 136 ms to
+  77.4 ms (`encodeAsync` 80.9 ms, 1.76 times as fast) and 1,024-token
+  encoding drops from 535 ms to 358.6 ms (`encodeAsync` 410.3 ms, 1.49 times
+  vs 0.7.3 and 3.86 times vs 0.7.2, relative L2 7.3e-6 vs CPU).
+
 ## 0.7.3
 
 - Audio log-mel feature extraction (`Lfm3AudioFrontend`) now uses a
