@@ -8,15 +8,17 @@ each conversation. `ChatTurn` is the same result type used by text chat.
 The language backbone can run on CPU, Metal or Vulkan where the existing engine
 supports it. `LocalVisionModel` quantizes the vision encoder's linear
 weights to Q8 or reuses cached Q8 weights on the first image. It runs their
-products on the same backend as the language model. On the GPU, the encoder
-submits the feed-forward gate and up projections together, and the query,
-key and value projections together. Each group shares one input upload.
-The CPU consumes the separate GPU output buffers before the next product
-reuses them. If a group lacks a GPU matrix or scratch space, the encoder
-runs its products individually. Convolution inputs and residual updates read
-GPU projection outputs directly. Projections that must survive another
-product keep their own copies. Native CPU kernels run float32 residual
-addition, patch projection, RMS normalization, spatial convolution and
+products on the same backend as the language model. On the GPU, each attention
+block runs its query, key and value projections, Q/K head RMSNorm and axial
+RoPE, bidirectional full attention (tiling past threadgroup or shared memory
+limits) and output projection in one command buffer. Feed-forward layers submit
+their gate and up projections together, sharing one input upload; the CPU
+consumes the separate GPU output buffers before the next product reuses them.
+If a block or group lacks a GPU weight or scratch space, the encoder falls back
+to grouped or individual projections with CPU attention. Convolution inputs and
+residual updates read GPU projection outputs directly. Projections that must
+survive another product keep their own copies. Native CPU kernels run float32
+residual addition, patch projection, RMS normalization, spatial convolution and
 the feed-forward SiLU gate on both backends. On Apple platforms, SiLU uses
 Accelerate's double-precision vector exponential in tiles of up to 256 values.
 Tiles with extreme inputs, subnormal float32 results or values near float32
@@ -25,12 +27,12 @@ before multiplying by the up projection.
 
 Each image shares one axial
 RoPE table across attention layers, queries and keys. Native CPU kernels
-also rotate the heads and apply the projector's LayerNorm and erf-based
-GELU. Older external libraries use Dart for missing operations. Patch widths
-that are not multiples of four use the Dart projection. Attention stays
-on the CPU. On ARM64, full attention shares key and
-value loads across four queries when the token count is divisible by four
-and the head dimension by 16. Other shapes use one query at a time.
+also rotate the heads on the CPU fallback path and apply the projector's
+LayerNorm and erf-based GELU. Older external libraries use Dart for missing
+operations. Patch widths that are not multiples of four use the Dart
+projection. On the CPU backend (or fallback), full attention on ARM64 shares
+key and value loads across four queries when the token count is divisible by
+four and the head dimension by 16; other shapes use one query at a time.
 Public-API OCR and follow-up tests have run on macOS
 CPU and Metal. Initial physical iPhone timing/memory results are recorded in
 the [device report](lfm3_vl_iphone_validation_2026-11-01.md); Android/Vulkan vision

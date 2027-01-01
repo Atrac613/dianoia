@@ -951,7 +951,7 @@ typedef struct {
   uint32_t xStride, ropeStride;
 } HeadParams;
 
-// The kernel's workgroup is 64 = hd / 2 invocations: head_dim 128.
+// Any even head_dim; the workgroup loops over hd / 2 pairs.
 LAB_EXPORT void lab_gpu_enc_head_norm_rope(int64_t x, int64_t xOffset, int64_t xStride, int64_t w,
                                            int64_t wOffset, int64_t rope, int64_t ropeOffset,
                                            int64_t ropeStride, int64_t heads, int64_t hd, int64_t n,
@@ -981,7 +981,7 @@ typedef struct {
   uint64_t q, keys, values, gate, out;
   uint32_t position, window, heads, hd, kvDim, group;
   float scale;
-  uint32_t gated;
+  uint32_t gated, full, pad;
 } AttentionParams;
 
 // A negative `gate` leaves heads ungated; the shader then never reads it.
@@ -1001,7 +1001,9 @@ static void encode_attention(int half, int64_t q, int64_t keys, int64_t values, 
                              (uint32_t)(kvHeads * hd),
                              (uint32_t)(heads / kvHeads),
                              (float)(1.0 / sqrt((double)hd)),
-                             gate >= 0 ? 1u : 0u};
+                             gate >= 0 ? 1u : 0u,
+                             0u,
+                             0u};
   // attention.comp keeps every score of the last token in a shared array
   // of kMaxKeys; past that, attention_long.comp's tiles.
   const int64_t last = position + n - 1;
@@ -1024,6 +1026,31 @@ LAB_EXPORT void lab_gpu_enc_attention_f16(int64_t q, int64_t keys, int64_t value
                                           int64_t heads, int64_t kvHeads, int64_t hd,
                                           int64_t window) {
   encode_attention(1, q, keys, values, gate, out, position, n, heads, kvHeads, hd, window);
+}
+
+// Bidirectional full attention over all n tokens, ungated, for vision
+// layers. Uses attention.comp while n <= kMaxKeys, then attention_long.comp.
+LAB_EXPORT void lab_gpu_enc_attention_full(int64_t q, int64_t keys, int64_t values, int64_t out,
+                                           int64_t n, int64_t heads, int64_t kvHeads,
+                                           int64_t hd) {
+  const AttentionParams p = {at(q, 0),
+                             at(keys, 0),
+                             at(values, 0),
+                             0,
+                             at(out, 0),
+                             (uint32_t)n,
+                             0u,
+                             (uint32_t)heads,
+                             (uint32_t)hd,
+                             (uint32_t)(kvHeads * hd),
+                             (uint32_t)(heads / kvHeads),
+                             (float)(1.0 / sqrt((double)hd)),
+                             0u,
+                             1u,
+                             0u};
+  const VkPipeline kernel = n <= kMaxKeys ? gAttention : gAttentionLong;
+  dispatch(kKindAttention, kernel, &p, sizeof p, (uint32_t)heads, (uint32_t)n);
+  wrote(out);
 }
 
 // Whether a half KV cache can be used.

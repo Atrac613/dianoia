@@ -156,6 +156,12 @@ final class Lfm3VisionEncoder {
       for (final e in _native.entries) {
         gpu.upload(e.key, e.value);
       }
+      for (final e in _weights.entries) {
+        if (e.key.endsWith('q_layernorm.weight') ||
+            e.key.endsWith('k_layernorm.weight')) {
+          gpu.uploadVector(e.key, e.value);
+        }
+      }
     } catch (_) {
       gpu.dispose();
       rethrow;
@@ -468,6 +474,24 @@ final class Lfm3VisionEncoder {
     final d = c.headDim;
     final kv = c.numKvHeads * d;
     final n = x.length ~/ h;
+    if (d % 4 == 0 && d <= 512 && c.numHeads * d == h) {
+      final projected = _gpu?.tryVisionAttention(
+        q: '${p}q_proj.weight',
+        k: '${p}k_proj.weight',
+        v: '${p}v_proj.weight',
+        out: '${p}out_proj.weight',
+        qNorm: '${p}q_layernorm.weight',
+        kNorm: '${p}k_layernorm.weight',
+        xs: x,
+        rope: rope,
+        n: n,
+        heads: c.numHeads,
+        kvHeads: c.numKvHeads,
+        headDim: d,
+        eps: c.normEps,
+      );
+      if (projected != null) return projected;
+    }
     final qkv = _gpu?.tryApplyGroup(
       ['${p}q_proj.weight', '${p}k_proj.weight', '${p}v_proj.weight'],
       x,

@@ -27,6 +27,7 @@ layout(push_constant) uniform Params {
   uint group;
   float scale;
   uint gated;
+  uint full;
 } p;
 
 shared float scores[TILE];
@@ -36,8 +37,9 @@ void main() {
   const uint head = gl_WorkGroupID.x, token = gl_WorkGroupID.y;
   const uint tid = gl_LocalInvocationID.x, threads = gl_WorkGroupSize.x;
   const uint pos = p.position + token;
-  const uint start = p.window > 0u && pos >= p.window ? pos - p.window + 1u : 0u;
-  const uint count = pos - start + 1u;
+  const uint start =
+      p.full != 0u ? 0u : (p.window > 0u && pos >= p.window ? pos - p.window + 1u : 0u);
+  const uint count = p.full != 0u ? p.position : (pos - start + 1u);
   const uint qo = (token * p.heads + head) * p.hd;
   const uint kvo = head / p.group * p.hd;
   const uint hd4 = p.hd / 4;

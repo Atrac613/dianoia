@@ -196,6 +196,448 @@ void main() {
         );
       });
 
+      test(
+        'vision attention runs QKV, norm, RoPE, attention and out on GPU',
+        () {
+          final live = GpuForward.liveBuffers;
+          final layer = GpuLinear.start()!;
+          addTearDown(layer.dispose);
+          for (final (format, n, heads, kvHeads, d) in [
+            ('q8', 1, 2, 1, 16),
+            ('q8', 9, 4, 2, 16),
+            ('q4', 41, 8, 4, 32),
+            ('q8', 64, 16, 8, 64),
+          ]) {
+            final h = heads * d, kv = kvHeads * d;
+            NativeMatrix make(int rows, int cols) {
+              final w = values(rows * cols);
+              return format == 'q4'
+                  ? NativeQ4Matrix.quantize(w, rows, cols)
+                  : NativeQ8Matrix.quantize(w, rows, cols);
+            }
+
+            final mq = make(h, h), mk = make(kv, h), mv = make(kv, h);
+            final mo = make(h, h);
+            addTearDown(() {
+              mq.free();
+              mk.free();
+              mv.free();
+              mo.free();
+            });
+            final qNorm = values(d), kNorm = values(d);
+            layer
+              ..upload('q', mq)
+              ..upload('k', mk)
+              ..upload('v', mv)
+              ..upload('o', mo)
+              ..uploadVector('qn', qNorm)
+              ..uploadVector('kn', kNorm);
+
+            final xs = values(n * h);
+            final rope = Float32List(n * d);
+            for (var t = 0; t < n; t++) {
+              for (var j = 0; j < d ~/ 2; j++) {
+                final angle = (t + 1) * (j + 1) * 0.03;
+                rope[t * d + j] = math.cos(angle);
+                rope[t * d + d ~/ 2 + j] = math.sin(angle);
+              }
+            }
+            const eps = 1e-5;
+
+            final qCpu = Float32List(n * h);
+            final kCpu = Float32List(n * kv);
+            final vCpu = Float32List(n * kv);
+            mq.apply(xs, qCpu, n, int8Inputs: false);
+            mk.apply(xs, kCpu, n, int8Inputs: false);
+            mv.apply(xs, vCpu, n, int8Inputs: false);
+            final qNormed = nativeVisionRmsNorm(qCpu, qNorm, eps);
+            final kNormed = nativeVisionRmsNorm(kCpu, kNorm, eps);
+            nativeVisionRope(qNormed, rope, d);
+            nativeVisionRope(kNormed, rope, d);
+            final attnCpu = Float32List(n * h);
+            nativeFullAttention(
+              qNormed,
+              kNormed,
+              vCpu,
+              attnCpu,
+              n: n,
+              heads: heads,
+              kvHeads: kvHeads,
+              headDim: d,
+              scale: 1 / math.sqrt(d),
+            );
+            final expected = Float32List(n * h);
+            mo.apply(attnCpu, expected, n, int8Inputs: false);
+
+            final actual = layer.tryVisionAttention(
+              q: 'q',
+              k: 'k',
+              v: 'v',
+              out: 'o',
+              qNorm: 'qn',
+              kNorm: 'kn',
+              xs: xs,
+              rope: rope,
+              n: n,
+              heads: heads,
+              kvHeads: kvHeads,
+              headDim: d,
+              eps: eps,
+            )!;
+            expect(actual.length, expected.length);
+            for (var i = 0; i < expected.length; i++) {
+              expect(
+                actual[i],
+                closeTo(expected[i], 2e-3 + 2e-3 * expected[i].abs()),
+                reason: '$format n=$n heads=$heads/$kvHeads d=$d index $i',
+              );
+            }
+          }
+          layer.dispose();
+          expect(GpuForward.liveBuffers, live);
+        },
+      );
+
+      test('vision attention tiles past threadgroup memory', () {
+        final live = GpuForward.liveBuffers;
+        final layer = GpuLinear.start()!;
+        addTearDown(layer.dispose);
+        // Exceeds both Metal's 8,160-key and Vulkan's 4,096-key whole kernel.
+        const n = 8200, heads = 1, kvHeads = 1, d = 32;
+        final id = Float32List(d * d);
+        for (var i = 0; i < d; i++) {
+          id[i * d + i] = 1;
+        }
+        final mq = NativeQ8Matrix.quantize(id, d, d);
+        final mk = NativeQ8Matrix.quantize(id, d, d);
+        final mv = NativeQ8Matrix.quantize(id, d, d);
+        final mo = NativeQ8Matrix.quantize(id, d, d);
+        addTearDown(() {
+          mq.free();
+          mk.free();
+          mv.free();
+          mo.free();
+        });
+        final ones = Float32List(d)..fillRange(0, d, 1);
+        final rope = Float32List(n * d);
+        for (var t = 0; t < n; t++) {
+          for (var j = 0; j < d ~/ 2; j++) {
+            rope[t * d + j] = 1;
+          }
+        }
+        layer
+          ..upload('q', mq)
+          ..upload('k', mk)
+          ..upload('v', mv)
+          ..upload('o', mo)
+          ..uploadVector('qn', ones)
+          ..uploadVector('kn', ones);
+        final xs = values(n * d);
+        final actual = Float32List.fromList(
+          layer.tryVisionAttention(
+            q: 'q',
+            k: 'k',
+            v: 'v',
+            out: 'o',
+            qNorm: 'qn',
+            kNorm: 'kn',
+            xs: xs,
+            rope: rope,
+            n: n,
+            heads: heads,
+            kvHeads: kvHeads,
+            headDim: d,
+            eps: 1e-5,
+          )!,
+        );
+        // Check representative rows against direct double-precision attention
+        // on the normalized Q/K and raw V (matrices are identity).
+        final qk = nativeVisionRmsNorm(xs, ones, 1e-5);
+        final scale = 1 / math.sqrt(d);
+        for (final t in [0, 17, 2048, 4096, n - 1]) {
+          final scores = Float64List(n);
+          var maxScore = double.negativeInfinity;
+          for (var s = 0; s < n; s++) {
+            var dot = 0.0;
+            for (var j = 0; j < d; j++) {
+              dot += qk[t * d + j] * qk[s * d + j];
+            }
+            scores[s] = dot * scale;
+            if (scores[s] > maxScore) maxScore = scores[s];
+          }
+          var total = 0.0;
+          for (var s = 0; s < n; s++) {
+            scores[s] = math.exp(scores[s] - maxScore);
+            total += scores[s];
+          }
+          for (var j = 0; j < d; j++) {
+            var sum = 0.0;
+            for (var s = 0; s < n; s++) {
+              sum += scores[s] * xs[s * d + j];
+            }
+            final expected = sum / total;
+            expect(
+              actual[t * d + j],
+              closeTo(expected, 1e-4 + 1e-4 * expected.abs()),
+              reason: 'token $t dim $j',
+            );
+          }
+        }
+        layer.dispose();
+        expect(GpuForward.liveBuffers, live);
+      });
+
+      test(
+        'vision attention validates inputs, aliasing and missing weights',
+        () {
+          final live = GpuForward.liveBuffers;
+          final layer = GpuLinear.start()!;
+          addTearDown(layer.dispose);
+          final m = NativeQ8Matrix.quantize(values(32 * 32), 32, 32);
+          addTearDown(m.free);
+          final norm = values(16);
+          final xs = values(5 * 32);
+          final rope = Float32List(5 * 16);
+          for (var t = 0; t < 5; t++) {
+            for (var j = 0; j < 8; j++) {
+              rope[t * 16 + j] = 1;
+            }
+          }
+          expect(
+            () => layer.uploadVector('empty', Float32List(0)),
+            throwsArgumentError,
+          );
+          layer
+            ..upload('q', m)
+            ..upload('k', m)
+            ..upload('v', m)
+            ..upload('o', m)
+            ..uploadVector('qn', norm);
+          // Missing kNorm returns null.
+          expect(
+            layer.tryVisionAttention(
+              q: 'q',
+              k: 'k',
+              v: 'v',
+              out: 'o',
+              qNorm: 'qn',
+              kNorm: 'kn',
+              xs: xs,
+              rope: rope,
+              n: 5,
+              heads: 2,
+              kvHeads: 2,
+              headDim: 16,
+              eps: 1e-5,
+            ),
+            isNull,
+          );
+          // Re-uploading a vector replaces and releases the old buffer.
+          layer
+            ..uploadVector('kn', values(16))
+            ..uploadVector('kn', norm);
+          // Borrowed view as xs must match an owned copy.
+          final view = layer.applyView('q', xs, 5);
+          final copy = Float32List.fromList(view);
+          final fromView = Float32List.fromList(
+            layer.tryVisionAttention(
+              q: 'q',
+              k: 'k',
+              v: 'v',
+              out: 'o',
+              qNorm: 'qn',
+              kNorm: 'kn',
+              xs: view,
+              rope: rope,
+              n: 5,
+              heads: 2,
+              kvHeads: 2,
+              headDim: 16,
+              eps: 1e-5,
+            )!,
+          );
+          final fromCopy = layer.tryVisionAttention(
+            q: 'q',
+            k: 'k',
+            v: 'v',
+            out: 'o',
+            qNorm: 'qn',
+            kNorm: 'kn',
+            xs: copy,
+            rope: rope,
+            n: 5,
+            heads: 2,
+            kvHeads: 2,
+            headDim: 16,
+            eps: 1e-5,
+          )!;
+          expect(fromView, orderedEquals(fromCopy));
+          expect(
+            () => layer.tryVisionAttention(
+              q: 'q',
+              k: 'k',
+              v: 'v',
+              out: 'o',
+              qNorm: 'qn',
+              kNorm: 'kn',
+              xs: xs,
+              rope: rope,
+              n: 5,
+              heads: 2,
+              kvHeads: 2,
+              headDim: 14,
+              eps: 1e-5,
+            ),
+            throwsArgumentError,
+          );
+          layer.dispose();
+          expect(GpuForward.liveBuffers, live);
+        },
+      );
+
+      test('vision encoder on GPU matches CPU quantized encoder', () {
+        final live = GpuForward.liveBuffers;
+        final config = Lfm3VlConfig.fromJson({
+          'model_type': 'lfm3_vl',
+          'tie_word_embeddings': true,
+          'projector_bias': true,
+          'projector_hidden_act': 'gelu',
+          'image_token_id': 1,
+          'video_token_id': 4,
+          'vision_start_token_id': 2,
+          'vision_end_token_id': 3,
+          'downsample_factor': 2,
+          'projector_hidden_size': 64,
+          'projector_layer_norm_eps': 1e-5,
+          'text_config': {
+            'model_type': 'lfm3',
+            'bos_token_id': 5,
+            'eos_token_id': 6,
+            'pad_token_id': 0,
+            'hidden_size': 64,
+            'intermediate_size': 128,
+            'num_hidden_layers': 1,
+            'num_attention_heads': 4,
+            'num_key_value_heads': 2,
+            'head_dim': 16,
+            'vocab_size': 32,
+            'norm_eps': 1e-5,
+            'conv_L_cache': 3,
+            'conv_bias': false,
+            'max_position_embeddings': 256,
+            'sliding_window': 16,
+            'use_sandwich_norm': true,
+            'tie_word_embeddings': true,
+            'layer_types': ['full_attention'],
+            'rope_parameters': {
+              'full_attention': {
+                'partial_rotary_factor': 0.5,
+                'rope_theta': 1000000.0,
+                'rope_type': 'default',
+              },
+              'sliding_attention': {
+                'rope_theta': 10000.0,
+                'rope_type': 'default',
+              },
+            },
+          },
+          'vision_config': {
+            'model_type': 'lfm3_vl_vision',
+            'hidden_size': 64,
+            'intermediate_size': 128,
+            'num_hidden_layers': 2,
+            'num_attention_heads': 4,
+            'num_key_value_heads': 2,
+            'patch_size': 2,
+            'spatial_merge_size': 2,
+            'temporal_patch_size': 2,
+            'in_channels': 3,
+            'conv_kernel_size': 3,
+            'norm_eps': 1e-5,
+            'layer_types': ['conv', 'full_attention'],
+            'rope_parameters': {'rope_theta': 10000.0, 'rope_type': 'axial'},
+          },
+        });
+        final shapes = lfm3VisionTensorShapes(config);
+        final weightsCpu = <String, Float32List>{};
+        final nativeCpu = <String, NativeMatrix>{};
+        final weightsGpu = <String, Float32List>{};
+        final nativeGpu = <String, NativeMatrix>{};
+        for (final e in shapes.entries) {
+          final count = e.value.fold(1, (a, b) => a * b);
+          final data = Float32List.fromList([
+            for (var i = 0; i < count; i++) (random.nextDouble() - 0.5) * 0.25,
+          ]);
+          if (e.value.length == 2 &&
+              e.value[1] % 32 == 0 &&
+              !e.key.endsWith('patchifier.weight')) {
+            nativeCpu[e.key] = NativeQ8Matrix.quantize(
+              data,
+              e.value[0],
+              e.value[1],
+            );
+            nativeGpu[e.key] = NativeQ8Matrix.quantize(
+              data,
+              e.value[0],
+              e.value[1],
+            );
+          } else {
+            weightsCpu[e.key] = data;
+            weightsGpu[e.key] = Float32List.fromList(data);
+          }
+        }
+        final cpuEnc = Lfm3VisionEncoder.fromWeights(
+          config,
+          weightsCpu,
+          native: nativeCpu,
+        );
+        final gpuEnc = Lfm3VisionEncoder.fromWeights(
+          config,
+          weightsGpu,
+          native: nativeGpu,
+        );
+        addTearDown(() {
+          cpuEnc.close();
+          gpuEnc.close();
+        });
+        expect(gpuEnc.useGpu(), isTrue);
+        final processor = Lfm3ImageProcessor(
+          patchSize: 2,
+          mergeSize: 2,
+          temporalPatchSize: 2,
+          minPixels: 16,
+          maxPixels: 4096,
+        );
+        final rgb = Uint8List.fromList([
+          for (var i = 0; i < 16 * 12 * 3; i++) (i * 29 + 11) & 0xff,
+        ]);
+        final image = processor.prepareRgb(rgb, height: 12, width: 16);
+        final cpuStages = <String, Float32List>{};
+        final gpuStages = <String, Float32List>{};
+        final expected = cpuEnc.encode(
+          image,
+          capture: (s, r) => cpuStages[s] = r,
+        );
+        final actual = gpuEnc.encode(
+          image,
+          capture: (s, r) => gpuStages[s] = r,
+        );
+        expect(gpuStages.keys, orderedEquals(cpuStages.keys));
+        for (final stage in cpuStages.keys) {
+          final a = gpuStages[stage]!, b = cpuStages[stage]!;
+          for (var i = 0; i < b.length; i++) {
+            expect(
+              a[i],
+              closeTo(b[i], 2e-3 + 2e-3 * b[i].abs()),
+              reason: '$stage index $i',
+            );
+          }
+        }
+        expect(actual.length, expected.length);
+        gpuEnc.close();
+        expect(GpuForward.liveBuffers, live);
+      });
+
       test('frees its buffers once and then refuses work', () {
         final live = GpuForward.liveBuffers;
         final other = GpuLinear.start()!;

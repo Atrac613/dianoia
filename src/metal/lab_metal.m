@@ -538,7 +538,7 @@ kernel void conv(device const float* bcx [[buffer(0)]],
 }
 
 struct AttentionParams {
-  uint position;  // of token 0
+  uint position;  // of token 0 (or total keys when full != 0)
   uint window;    // 0: every earlier key; else the last `window` keys
   uint heads;
   uint hd;
@@ -546,6 +546,7 @@ struct AttentionParams {
   uint group;     // query heads per KV head
   float scale;
   uint gated;     // 0: no output gate (the gate buffer is not read)
+  uint full;      // 0: causal attention; 1: bidirectional over `position` keys
 };
 
 // Causal attention of n tokens whose keys and values are already cached,
@@ -571,8 +572,9 @@ static void attention_body(device const float* q, device const T* keys,
   const uint threads = size.x;
   const uint head = group.x;
   const uint pos = p.position + group.y;
-  const uint start = p.window > 0 && pos >= p.window ? pos - p.window + 1 : 0;
-  const uint count = pos - start + 1;
+  const uint start =
+      p.full ? 0 : (p.window > 0 && pos >= p.window ? pos - p.window + 1 : 0);
+  const uint count = p.full ? p.position : (pos - start + 1);
   const ulong qo = ((ulong)group.y * p.heads + head) * p.hd;
   const uint simds = threads / 32;
   const uint kvo = head / p.group * p.hd;
@@ -671,8 +673,9 @@ static void attention_long_body(device const float* q, device const T* keys,
   const uint threads = size.x;
   const uint head = group.x;
   const uint pos = p.position + group.y;
-  const uint start = p.window > 0 && pos >= p.window ? pos - p.window + 1 : 0;
-  const uint count = pos - start + 1;
+  const uint start =
+      p.full ? 0 : (p.window > 0 && pos >= p.window ? pos - p.window + 1 : 0);
+  const uint count = p.full ? p.position : (pos - start + 1);
   const ulong qo = ((ulong)group.y * p.heads + head) * p.hd;
   const uint simds = threads / 32;
   const uint kvo = head / p.group * p.hd;
@@ -1622,7 +1625,7 @@ void lab_gpu_enc_conv(int64_t bcx, int64_t weight, int64_t weightOffset, int64_t
 typedef struct {
   uint32_t position, window, heads, hd, kvDim, group;
   float scale;
-  uint32_t gated;
+  uint32_t gated, full;
 } AttentionParams;
 
 typedef struct {
@@ -1647,7 +1650,8 @@ static void encode_attention(int half, int64_t q, int64_t keys, int64_t values, 
                              (uint32_t)(kvHeads * hd),
                              (uint32_t)(heads / kvHeads),
                              (float)(1.0 / sqrt((double)hd)),
-                             gate >= 0 ? 1u : 0u};
+                             gate >= 0 ? 1u : 0u,
+                             0u};
   // The whole kernel keeps every score of the last token in threadgroup
   // memory, next to 128 bytes of its own; past that, the tiled one.
   const BOOL fits =
@@ -1681,6 +1685,37 @@ void lab_gpu_enc_attention_f16(int64_t q, int64_t keys, int64_t values, int64_t 
                                int64_t out, int64_t position, int64_t n, int64_t heads,
                                int64_t kvHeads, int64_t hd, int64_t window) {
   encode_attention(1, q, keys, values, gate, out, position, n, heads, kvHeads, hd, window);
+}
+
+// Bidirectional full attention over all n tokens, ungated, for vision
+// layers. Uses the whole kernel while n scores fit in threadgroup memory,
+// then the tiled kernel.
+void lab_gpu_enc_attention_full(int64_t q, int64_t keys, int64_t values, int64_t out, int64_t n,
+                                int64_t heads, int64_t kvHeads, int64_t hd) {
+  const AttentionParams p = {(uint32_t)n,
+                             0u,
+                             (uint32_t)heads,
+                             (uint32_t)hd,
+                             (uint32_t)(kvHeads * hd),
+                             (uint32_t)(heads / kvHeads),
+                             (float)(1.0 / sqrt((double)hd)),
+                             0u,
+                             1u};
+  const BOOL fits = (NSUInteger)n * 4 + 128 <= gDevice.maxThreadgroupMemoryLength;
+  const id<MTLComputePipelineState> state = fits ? gAttention : gAttentionLong;
+  [gEnc setComputePipelineState:state];
+  [gEnc setBuffer:gTable[q] offset:0 atIndex:0];
+  [gEnc setBuffer:gTable[keys] offset:0 atIndex:1];
+  [gEnc setBuffer:gTable[values] offset:0 atIndex:2];
+  [gEnc setBuffer:gTable[q] offset:0 atIndex:3];
+  [gEnc setBuffer:gTable[out] offset:0 atIndex:4];
+  [gEnc setBytes:&p length:sizeof p atIndex:5];
+  if (fits) {
+    [gEnc setThreadgroupMemoryLength:((NSUInteger)n * 4 + 15) / 16 * 16 atIndex:0];
+  }
+  [gEnc dispatchThreadgroups:MTLSizeMake((NSUInteger)heads, (NSUInteger)n, 1)
+       threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+  profiled(kKindAttention);
 }
 
 // Attention of n tokens by blocks of `block` keys (attention_split, then

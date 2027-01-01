@@ -282,6 +282,21 @@ external void _attention(
   int window,
 );
 
+@Native<Void Function(Int64, Int64, Int64, Int64, Int64, Int64, Int64, Int64)>(
+  symbol: 'lab_gpu_enc_attention_full',
+  isLeaf: true,
+)
+external void _attentionFull(
+  int q,
+  int keys,
+  int values,
+  int out,
+  int n,
+  int heads,
+  int kvHeads,
+  int hd,
+);
+
 @Native<
   Void Function(
     Int64,
@@ -1708,14 +1723,33 @@ final class GpuLinear {
   static GpuLinear? start() => _init() == 1 ? GpuLinear._() : null;
 
   final _matrices = <String, _Matrix>{};
+  final _vectors = <String, _Buffer>{};
   final _owned = <int>[];
-  // Slot zero holds the input. Each product needs a distinct output,
-  // including when a CPU kernel mutates one of them in place.
-  final _scratch = List<_Buffer?>.filled(4, null);
+  // Slot zero holds the input (and reused as attention output). Slots 1..3
+  // hold distinct projection outputs. Slot 4 holds per-image RoPE tables.
+  final _scratch = List<_Buffer?>.filled(5, null);
   bool _disposed = false;
 
   /// The names of the matrices [upload] copied in.
   Iterable<String> get names => _matrices.keys;
+
+  /// Copies a 1D float32 parameter vector (such as a head norm weight) into
+  /// a GPU buffer under [name].
+  void uploadVector(String name, Float32List values) {
+    _checkOpen();
+    if (values.isEmpty) {
+      throw ArgumentError('GPU vector $name must not be empty');
+    }
+    final buffer = _Buffer(values.length);
+    _owned.add(buffer.handle);
+    buffer.view.setAll(0, values);
+    final previous = _vectors[name];
+    if (previous != null) {
+      _owned.remove(previous.handle);
+      _release(previous.handle);
+    }
+    _vectors[name] = buffer;
+  }
 
   /// Copies [matrix] (Q4 or Q8) into a GPU buffer of its own, under [name].
   void upload(String name, CachedMatrix matrix) {
@@ -1824,6 +1858,129 @@ final class GpuLinear {
     ];
   }
 
+  /// Runs a vision attention block (`q_proj`, `k_proj`, `v_proj`, head
+  /// RMSNorm + axial RoPE on Q and K, bidirectional full attention, and
+  /// `out_proj`) in one command buffer.
+  ///
+  /// Returns a borrowed output view, valid until the next GPU product or
+  /// disposal, or null if a required weight is missing or scratch storage is
+  /// unavailable. Never retain the view across an await or yield.
+  Float32List? tryVisionAttention({
+    required String q,
+    required String k,
+    required String v,
+    required String out,
+    required String qNorm,
+    required String kNorm,
+    required Float32List xs,
+    required Float32List rope,
+    required int n,
+    required int heads,
+    required int kvHeads,
+    required int headDim,
+    required double eps,
+  }) {
+    _checkOpen();
+    if (n < 1 ||
+        heads <= 0 ||
+        kvHeads <= 0 ||
+        heads % kvHeads != 0 ||
+        headDim <= 0 ||
+        headDim % 4 != 0 ||
+        headDim > 512) {
+      throw ArgumentError(
+        'GPU vision attention: bad shape n=$n heads=$heads/$kvHeads d=$headDim',
+      );
+    }
+    final mq = _matrices[q], mk = _matrices[k], mv = _matrices[v];
+    final mo = _matrices[out];
+    final wq = _vectors[qNorm], wk = _vectors[kNorm];
+    if (mq == null ||
+        mk == null ||
+        mv == null ||
+        mo == null ||
+        wq == null ||
+        wk == null) {
+      return null;
+    }
+    final qDim = heads * headDim, kvDim = kvHeads * headDim;
+    if (mq.rows != qDim ||
+        mk.rows != kvDim ||
+        mv.rows != kvDim ||
+        mk.cols != mq.cols ||
+        mv.cols != mq.cols ||
+        mo.cols != qDim ||
+        wq.length != headDim ||
+        wk.length != headDim ||
+        xs.length < n * mq.cols ||
+        rope.length < n * headDim) {
+      throw ArgumentError('GPU vision attention: incompatible tensor shapes');
+    }
+    final _Buffer xBuf, qBuf, kBuf, vBuf, ropeBuf;
+    try {
+      // Copy xs before growing any output slot in case xs is a borrowed view.
+      xBuf = _reserve(0, math.max(n * mq.cols, n * qDim));
+      xBuf.view.setRange(0, n * mq.cols, xs);
+      qBuf = _reserve(1, math.max(n * qDim, n * mo.rows));
+      kBuf = _reserve(2, n * kvDim);
+      vBuf = _reserve(3, n * kvDim);
+      ropeBuf = _reserve(4, n * headDim);
+      ropeBuf.view.setRange(0, n * headDim, rope);
+    } on StateError {
+      _drop(2);
+      _drop(3);
+      _drop(4);
+      return null;
+    }
+    _begin();
+    mq.encode(xBuf.handle, qBuf.handle, 0, n);
+    mk.encode(xBuf.handle, kBuf.handle, 0, n);
+    mv.encode(xBuf.handle, vBuf.handle, 0, n);
+    _headNormRope(
+      qBuf.handle,
+      0,
+      qDim,
+      wq.handle,
+      0,
+      ropeBuf.handle,
+      0,
+      headDim,
+      heads,
+      headDim,
+      n,
+      eps,
+    );
+    _headNormRope(
+      kBuf.handle,
+      0,
+      kvDim,
+      wk.handle,
+      0,
+      ropeBuf.handle,
+      0,
+      headDim,
+      kvHeads,
+      headDim,
+      n,
+      eps,
+    );
+    // xBuf is no longer read after QKV projections; reuse it for attention output.
+    _attentionFull(
+      qBuf.handle,
+      kBuf.handle,
+      vBuf.handle,
+      xBuf.handle,
+      n,
+      heads,
+      kvHeads,
+      headDim,
+    );
+    // qBuf is no longer read after attention; reuse it for out_proj output.
+    mo.encode(xBuf.handle, qBuf.handle, 0, n);
+    if (_commit(1) != 1) throw StateError('GPU command buffer failed');
+    return Float32List.sublistView(qBuf.view, 0, n * mo.rows);
+  }
+
   _Buffer _input(Float32List xs, int count) {
     final x = _reserve(0, count);
     // xs may be a previous output. Copy it before resizing any output.
@@ -1859,6 +2016,7 @@ final class GpuLinear {
     _owned.forEach(_release);
     _owned.clear();
     _matrices.clear();
+    _vectors.clear();
     _scratch.fillRange(0, _scratch.length, null);
   }
 }
