@@ -118,6 +118,14 @@ void main() {
     expect(() => encoder.encode(image), throwsArgumentError);
   });
 
+  test('closed encoder rejects encode and encodeAsync immediately', () async {
+    encoder.close();
+    final bad = syntheticVisionImage(2, 2);
+    bad.pixelValues[0] = double.nan;
+    expect(() => encoder.encode(bad), throwsStateError);
+    await expectLater(encoder.encodeAsync(bad), throwsStateError);
+  });
+
   test('missing and incorrect weight shapes fail while loading', () {
     final shapes = Map<String, Object?>.from(oracle['shapes'] as Map);
     shapes.remove('model.multi_modal_projector.linear_2.bias');

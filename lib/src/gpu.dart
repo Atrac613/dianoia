@@ -2409,7 +2409,9 @@ final class GpuLinear {
       }
     }
     if (!(Platform.isMacOS || Platform.isIOS) &&
-        (n > 65535 || (n * intermediateSize + 255) ~/ 256 > 65535)) {
+        (n > 65535 ||
+            (n * math.max(hiddenSize, intermediateSize) + 255) ~/ 256 >
+                65535)) {
       return null;
     }
 

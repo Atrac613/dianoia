@@ -525,16 +525,20 @@ kernel void gemm_f32_tiles(device const float* w_in [[buffer(0)]],
   threadgroup float* scratch = weights + simd * 64;
   for (ushort i = 0; i < TB * RB; i++) {
     const uint t = t0 + (firstToken + i / RB) * 8, r = row0 + (firstRow + i % RB) * 8;
-    if (t >= n || r >= rows) continue;
+    const bool in_bounds = t < n && r < rows;
+    const bool full = in_bounds && t + 8 <= n && r + 8 <= rows;
+    const bool edge = in_bounds && !full;
     device float* out = y + (ulong)t * rows + r;
-    if (t + 8 <= n && r + 8 <= rows) {
+    if (full) {
       simdgroup_store(acc[i], out, rows);
-      continue;
+    } else if (edge) {
+      simdgroup_store(acc[i], scratch, 8);
     }
-    simdgroup_store(acc[i], scratch, 8);
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (ushort e = lane; e < 64; e += 32) {
-      if (t + e / 8 < n && r + e % 8 < rows) out[(ulong)(e / 8) * rows + e % 8] = scratch[e];
+    if (edge) {
+      for (ushort e = lane; e < 64; e += 32) {
+        if (t + e / 8 < n && r + e % 8 < rows) out[(ulong)(e / 8) * rows + e % 8] = scratch[e];
+      }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }

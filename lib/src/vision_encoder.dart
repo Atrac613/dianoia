@@ -244,6 +244,7 @@ final class Lfm3VisionEncoder {
 
   ({List<(int, int)> positions, Int32List rasterToToken, int gh, int gw})
   _prepareGeometry(VisionImageInput image) {
+    if (_closed) throw StateError('vision encoder is closed');
     final c = config.vision;
     if (c.inChannels != 3 ||
         image.patchSize != c.patchSize ||
