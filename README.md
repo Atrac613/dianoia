@@ -13,9 +13,12 @@ Dart owns the tokenizer, chat template, graph and conversation state. Native
 code provides quantized CPU kernels and the Metal/Vulkan language backend.
 The vision encoder's linear layers run as quantized products: Q8 (quantized
 on the first image and [cached in writable bundles](docs/vision_chat_api.md))
-for LFM3-VL, the mmproj's Q4 for LFM3-Omni. They and the encoder's attention
-and feed-forward blocks run on the GPU when the language model does, otherwise
-in the native CPU kernels; the rest of the encoder runs on the CPU.
+for LFM3-VL, the mmproj's Q4 for LFM3-Omni. When the language model runs on
+the GPU, the vision encoder's patchifier, embedding norm, 2D spatial
+convolution, attention and feed-forward layers run on the GPU with the
+residual stream resident across layers, and `AudioSynthesizer` runs the
+speech Depthformer on the GPU while overlapping CPU LiquidCodec decoding
+with the language model; otherwise they run in the native CPU kernels.
 
 `package:dianoia/dianoia.dart` is the app API and may change before 1.0.
 `package:dianoia/lab.dart` exposes internals without a stability promise.

@@ -19,8 +19,10 @@
 /// [ModelStore.install], or build the official checkpoint on device with
 /// [VisionCheckpointSpec.lfm3VlQ8], or import paired official QAD GGUFs with
 /// [VisionGgufSpec.lfm3VlQadQ4]. Load it with [LocalVisionModel.loadBundle]. The vision
-/// encoder's quantized linear, attention and feed-forward blocks follow the
-/// language model onto the GPU. Use [ChatImage.encoded] or [ChatImage.fromFile]
+/// encoder's patchifier, embedding norm, 2D convolution, attention and
+/// feed-forward layers follow the language model onto the GPU, as does
+/// [AudioSynthesizer]'s speech Depthformer (with LiquidCodec kept on the CPU
+/// to overlap with language decoding). Use [ChatImage.encoded] or [ChatImage.fromFile]
 /// for PNG/JPEG input, or [ChatImage.rgb] for caller-decoded pixels.
 /// [AudioGgufSpec.lfm3AudioQ4] installs the paired audio model. Speak text with
 /// [AudioSynthesizer.load] and [AudioSynthesizer.synthesize], and save it with
