@@ -1759,10 +1759,11 @@ final class GpuLinear {
   // Shared buffers wrapped from a mapped file stay alive until dispose().
   final _shared = <int>{};
   // Slot 0 holds the input (and reused as attention/FFN output). Slots 1..3
-  // hold distinct projection outputs. Slot 4 holds per-image RoPE tables.
-  // Slot 5 holds the resident vision residual stream across layers (readback).
-  // Slot 6 holds per-image raster-to-token indices for 2D spatial conv.
-  final _scratch = List<_Buffer?>.filled(7, null);
+  // hold distinct projection outputs. Slot 4 holds per-image/clip RoPE tables.
+  // Slot 5 holds the resident residual stream across layers (readback).
+  // Slot 6 holds raster-to-token indices (vision) or 1D conv history (audio).
+  // Slot 7 holds a zeroed conv history template for batch audio encoding.
+  final _scratch = List<_Buffer?>.filled(8, null);
   bool _visionActive = false;
   bool _disposed = false;
 
@@ -2712,6 +2713,383 @@ final class GpuLinear {
     _add(norm, 0, x, 0, n * h);
   }
 
+  /// Runs every audio encoder layer in [layers] plus [postNorm] with the
+  /// residual stream and RoPE table kept resident on the GPU, encoding the
+  /// whole clip in one command buffer.
+  ///
+  /// Returns a borrowed view of the normalized output (`[n, hiddenSize]`),
+  /// valid until the next GPU call or disposal, or null if a required weight
+  /// is missing, another resident session is active, device limits are
+  /// exceeded, or scratch storage is unavailable.
+  Float32List? tryAudioLayers({
+    required Float32List xs,
+    required Float32List? rope,
+    required int n,
+    required int hiddenSize,
+    required int intermediateSize,
+    required double eps,
+    required String postNorm,
+    required List<GpuAudioLayerSpec> layers,
+  }) {
+    final prepared = _prepareAudioLayers(
+      xs: xs,
+      rope: rope,
+      n: n,
+      hiddenSize: hiddenSize,
+      intermediateSize: intermediateSize,
+      eps: eps,
+      postNorm: postNorm,
+      layers: layers,
+    );
+    if (prepared == null) return null;
+    _begin();
+    for (final layer in prepared.layers) {
+      _encodeAudioLayer(prepared, layer);
+    }
+    _encodeAudioPostNorm(prepared);
+    if (_commit(1) != 1) throw StateError('GPU command buffer failed');
+    return Float32List.sublistView(prepared.audioX.view, 0, n * hiddenSize);
+  }
+
+  /// Starts a GPU-resident audio pass so each layer and the final [postNorm]
+  /// run in one command buffer without copying the residual stream back to
+  /// the CPU between layers (for stage capture). The caller must call
+  /// [GpuAudioRunner.close] in a `finally` block.
+  GpuAudioRunner? startAudioLayers({
+    required Float32List xs,
+    required Float32List? rope,
+    required int n,
+    required int hiddenSize,
+    required int intermediateSize,
+    required double eps,
+    required String postNorm,
+    required List<GpuAudioLayerSpec> layers,
+  }) {
+    final prepared = _prepareAudioLayers(
+      xs: xs,
+      rope: rope,
+      n: n,
+      hiddenSize: hiddenSize,
+      intermediateSize: intermediateSize,
+      eps: eps,
+      postNorm: postNorm,
+      layers: layers,
+    );
+    if (prepared == null) return null;
+    _visionActive = true;
+    return GpuAudioRunner._(this, prepared);
+  }
+
+  _PreparedAudioLayers? _prepareAudioLayers({
+    required Float32List xs,
+    required Float32List? rope,
+    required int n,
+    required int hiddenSize,
+    required int intermediateSize,
+    required double eps,
+    required String postNorm,
+    required List<GpuAudioLayerSpec> layers,
+  }) {
+    _checkOpen();
+    if (_visionActive || layers.isEmpty) return null;
+    if (n < 1 ||
+        hiddenSize < 32 ||
+        intermediateSize < 1 ||
+        xs.length < n * hiddenSize) {
+      throw ArgumentError('GPU audio layers: bad dimensions');
+    }
+    if (!(Platform.isMacOS || Platform.isIOS) &&
+        (n > 65535 ||
+            (n * math.max(hiddenSize, intermediateSize) + 255) ~/ 256 >
+                65535)) {
+      return null;
+    }
+    final postNormBuf = _vectors[postNorm];
+    if (postNormBuf == null) return null;
+    if (postNormBuf.length != hiddenSize) {
+      throw ArgumentError('GPU audio layers: incompatible postNorm shape');
+    }
+
+    var hasConv = false;
+    var hasAttn = false;
+    var maxK = 0;
+    var maxKvDim = 0;
+    var headDim = 0;
+    final hasLong = _longAttention() == 1;
+    final maxShared = _maxThreadgroupMemory();
+    final resolved = <_ResolvedAudioLayer>[];
+    for (final spec in layers) {
+      final opNorm = _vectors[spec.operatorNorm];
+      final ffnNorm = _vectors[spec.ffnNorm];
+      final w1 = _matrices[spec.w1];
+      final w3 = _matrices[spec.w3];
+      final w2 = _matrices[spec.w2];
+      if (opNorm == null ||
+          ffnNorm == null ||
+          w1 == null ||
+          w3 == null ||
+          w2 == null) {
+        return null;
+      }
+      if (opNorm.length != hiddenSize ||
+          ffnNorm.length != hiddenSize ||
+          w1.rows != intermediateSize ||
+          w1.cols != hiddenSize ||
+          w3.rows != intermediateSize ||
+          w3.cols != hiddenSize ||
+          w2.rows != hiddenSize ||
+          w2.cols != intermediateSize) {
+        throw ArgumentError('GPU audio layers: incompatible FFN shapes');
+      }
+      if (spec.isConv) {
+        hasConv = true;
+        final k = spec.kernelSize;
+        if (k < 2 || k > 16) return null;
+        final pw1 = _matrices[spec.convPw1!];
+        final dw = _vectors[spec.convDw!];
+        final pw2 = _matrices[spec.convPw2!];
+        if (pw1 == null || dw == null || pw2 == null) return null;
+        if (pw1.rows != 3 * hiddenSize ||
+            pw1.cols != hiddenSize ||
+            dw.length != hiddenSize * k ||
+            pw2.rows != hiddenSize ||
+            pw2.cols != hiddenSize) {
+          throw ArgumentError('GPU audio layers: incompatible conv shapes');
+        }
+        if (k > maxK) maxK = k;
+        resolved.add(
+          _ResolvedAudioLayer.conv(
+            opNorm: opNorm,
+            convPw1: pw1,
+            convDw: dw,
+            convPw2: pw2,
+            kernelSize: k,
+            ffnNorm: ffnNorm,
+            w1: w1,
+            w3: w3,
+            w2: w2,
+          ),
+        );
+      } else {
+        hasAttn = true;
+        final d = spec.headDim;
+        if (spec.heads <= 0 ||
+            spec.kvHeads <= 0 ||
+            spec.heads % spec.kvHeads != 0 ||
+            d <= 0 ||
+            d % 4 != 0 ||
+            d > 512 ||
+            spec.heads * d != hiddenSize ||
+            spec.window < 0) {
+          return null;
+        }
+        final keysOfLast = spec.window > 0 && n > spec.window ? spec.window : n;
+        if (!hasLong && keysOfLast * 4 + 128 > maxShared) return null;
+        final mq = _matrices[spec.q!];
+        final mk = _matrices[spec.k!];
+        final mv = _matrices[spec.v!];
+        final mo = _matrices[spec.outProj!];
+        final qNorm = _vectors[spec.qNorm!];
+        final kNorm = _vectors[spec.kNorm!];
+        if (mq == null ||
+            mk == null ||
+            mv == null ||
+            mo == null ||
+            qNorm == null ||
+            kNorm == null) {
+          return null;
+        }
+        final kvDim = spec.kvHeads * d;
+        if (mq.rows != hiddenSize ||
+            mq.cols != hiddenSize ||
+            mk.rows != kvDim ||
+            mk.cols != hiddenSize ||
+            mv.rows != kvDim ||
+            mv.cols != hiddenSize ||
+            mo.rows != hiddenSize ||
+            mo.cols != hiddenSize ||
+            qNorm.length != d ||
+            kNorm.length != d) {
+          throw ArgumentError('GPU audio layers: incompatible attn shapes');
+        }
+        if (headDim == 0) {
+          headDim = d;
+        } else if (headDim != d) {
+          return null;
+        }
+        if (kvDim > maxKvDim) maxKvDim = kvDim;
+        resolved.add(
+          _ResolvedAudioLayer.attention(
+            opNorm: opNorm,
+            q: mq,
+            k: mk,
+            v: mv,
+            outProj: mo,
+            qNorm: qNorm,
+            kNorm: kNorm,
+            heads: spec.heads,
+            kvHeads: spec.kvHeads,
+            headDim: d,
+            window: spec.window,
+            ffnNorm: ffnNorm,
+            w1: w1,
+            w3: w3,
+            w2: w2,
+          ),
+        );
+      }
+    }
+
+    if (hasAttn && (rope == null || rope.length < n * headDim)) {
+      throw ArgumentError('GPU audio layers: bad RoPE table length');
+    }
+
+    final _Buffer audioX, normBuf, slot1, slot2;
+    _Buffer? vBuf, ropeBuf, convHist, zeroHist;
+    try {
+      audioX = _reserve(5, n * hiddenSize, readback: true);
+      audioX.view.setRange(0, n * hiddenSize, xs);
+      normBuf = _reserve(0, n * hiddenSize);
+      slot1 = _reserve(
+        1,
+        math.max(
+          hasConv ? n * 3 * hiddenSize : n * hiddenSize,
+          n * intermediateSize,
+        ),
+      );
+      slot2 = _reserve(2, math.max(n * hiddenSize, n * intermediateSize));
+      if (hasAttn) {
+        vBuf = _reserve(3, n * maxKvDim);
+        ropeBuf = _reserve(4, n * headDim);
+        ropeBuf.view.setRange(0, n * headDim, rope!);
+      }
+      if (hasConv) {
+        final histLen = (maxK - 1) * hiddenSize;
+        convHist = _reserve(6, histLen);
+        zeroHist = _reserve(7, histLen);
+        zeroHist.view.fillRange(0, histLen, 0.0);
+      }
+    } on StateError {
+      _drop(2);
+      _drop(3);
+      _drop(4);
+      _drop(5);
+      _drop(6);
+      _drop(7);
+      return null;
+    }
+
+    return _PreparedAudioLayers(
+      n: n,
+      hiddenSize: hiddenSize,
+      intermediateSize: intermediateSize,
+      eps: eps,
+      postNorm: postNormBuf,
+      audioX: audioX,
+      normBuf: normBuf,
+      slot1: slot1,
+      slot2: slot2,
+      vBuf: vBuf,
+      ropeBuf: ropeBuf,
+      convHist: convHist,
+      zeroHist: zeroHist,
+      layers: resolved,
+    );
+  }
+
+  void _encodeAudioLayer(_PreparedAudioLayers p, _ResolvedAudioLayer l) {
+    final n = p.n, h = p.hiddenSize, inter = p.intermediateSize, eps = p.eps;
+    final x = p.audioX.handle;
+    final norm = p.normBuf.handle;
+    final s1 = p.slot1.handle;
+    final s2 = p.slot2.handle;
+    _rmsNorm(x, 0, l.opNorm.handle, 0, norm, 0, n, h, eps, 0);
+    if (l.isConv) {
+      l.convPw1!.encode(norm, s1, 0, n);
+      _copy(
+        p.zeroHist!.handle,
+        0,
+        p.convHist!.handle,
+        0,
+        (l.kernelSize - 1) * h,
+      );
+      _conv(
+        s1,
+        l.convDw!.handle,
+        0,
+        p.convHist!.handle,
+        s2,
+        h,
+        l.kernelSize,
+        n,
+      );
+      l.convPw2!.encode(s2, norm, 0, n);
+      _add(norm, 0, x, 0, n * h);
+    } else {
+      final v = p.vBuf!.handle;
+      final rope = p.ropeBuf!.handle;
+      final d = l.headDim;
+      final kvDim = l.kvHeads * d;
+      l.q!.encode(norm, s1, 0, n);
+      l.k!.encode(norm, s2, 0, n);
+      l.v!.encode(norm, v, 0, n);
+      _headNormRope(
+        s1,
+        0,
+        h,
+        l.qNorm!.handle,
+        0,
+        rope,
+        0,
+        d,
+        l.heads,
+        d,
+        n,
+        eps,
+      );
+      _headNormRope(
+        s2,
+        0,
+        kvDim,
+        l.kNorm!.handle,
+        0,
+        rope,
+        0,
+        d,
+        l.kvHeads,
+        d,
+        n,
+        eps,
+      );
+      _attention(s1, s2, v, -1, norm, 0, n, l.heads, l.kvHeads, d, l.window);
+      l.outProj!.encode(norm, s1, 0, n);
+      _add(s1, 0, x, 0, n * h);
+    }
+    _rmsNorm(x, 0, l.ffnNorm.handle, 0, norm, 0, n, h, eps, 0);
+    l.w1.encode(norm, s1, 0, n);
+    l.w3.encode(norm, s2, 0, n);
+    _swiglu(s1, s2, n * inter);
+    l.w2.encode(s1, norm, 0, n);
+    _add(norm, 0, x, 0, n * h);
+  }
+
+  void _encodeAudioPostNorm(_PreparedAudioLayers p) {
+    final n = p.n, h = p.hiddenSize;
+    _rmsNorm(
+      p.audioX.handle,
+      0,
+      p.postNorm.handle,
+      0,
+      p.normBuf.handle,
+      0,
+      n,
+      h,
+      p.eps,
+      0,
+    );
+    _copy(p.normBuf.handle, 0, p.audioX.handle, 0, n * h);
+  }
+
   _Buffer _input(Float32List xs, int count) {
     final x = _reserve(0, count);
     // xs may be a previous output. Copy it before resizing any output.
@@ -2935,6 +3313,193 @@ final class GpuVisionRunner {
     _checkOpen();
     return Float32List.sublistView(
       _prepared.visionX.view,
+      0,
+      _prepared.n * _prepared.hiddenSize,
+    );
+  }
+
+  /// Releases the active-session lock on the parent [GpuLinear].
+  void close() {
+    if (_closed) return;
+    _closed = true;
+    _gpu._visionActive = false;
+  }
+}
+
+/// Weight names and parameters for one LFM2 audio encoder layer on [GpuLinear].
+final class GpuAudioLayerSpec {
+  const GpuAudioLayerSpec.conv({
+    required this.operatorNorm,
+    required this.convPw1,
+    required this.convDw,
+    required this.convPw2,
+    required this.ffnNorm,
+    required this.w1,
+    required this.w3,
+    required this.w2,
+    required this.kernelSize,
+  }) : isConv = true,
+       q = null,
+       k = null,
+       v = null,
+       qNorm = null,
+       kNorm = null,
+       outProj = null,
+       heads = 0,
+       kvHeads = 0,
+       headDim = 0,
+       window = 0;
+
+  const GpuAudioLayerSpec.attention({
+    required this.operatorNorm,
+    required this.q,
+    required this.k,
+    required this.v,
+    required this.qNorm,
+    required this.kNorm,
+    required this.outProj,
+    required this.ffnNorm,
+    required this.w1,
+    required this.w3,
+    required this.w2,
+    required this.heads,
+    required this.kvHeads,
+    required this.headDim,
+    required this.window,
+  }) : isConv = false,
+       convPw1 = null,
+       convDw = null,
+       convPw2 = null,
+       kernelSize = 0;
+
+  final bool isConv;
+  final String operatorNorm, ffnNorm, w1, w3, w2;
+  final String? convPw1, convDw, convPw2, q, k, v, qNorm, kNorm, outProj;
+  final int kernelSize, heads, kvHeads, headDim, window;
+}
+
+final class _ResolvedAudioLayer {
+  const _ResolvedAudioLayer.conv({
+    required this.opNorm,
+    required this.convPw1,
+    required this.convDw,
+    required this.convPw2,
+    required this.kernelSize,
+    required this.ffnNorm,
+    required this.w1,
+    required this.w3,
+    required this.w2,
+  }) : isConv = true,
+       q = null,
+       k = null,
+       v = null,
+       outProj = null,
+       qNorm = null,
+       kNorm = null,
+       heads = 0,
+       kvHeads = 0,
+       headDim = 0,
+       window = 0;
+
+  const _ResolvedAudioLayer.attention({
+    required this.opNorm,
+    required this.q,
+    required this.k,
+    required this.v,
+    required this.outProj,
+    required this.qNorm,
+    required this.kNorm,
+    required this.heads,
+    required this.kvHeads,
+    required this.headDim,
+    required this.window,
+    required this.ffnNorm,
+    required this.w1,
+    required this.w3,
+    required this.w2,
+  }) : isConv = false,
+       convPw1 = null,
+       convDw = null,
+       convPw2 = null,
+       kernelSize = 0;
+
+  final bool isConv;
+  final _Buffer opNorm, ffnNorm;
+  final _Matrix w1, w3, w2;
+  final _Matrix? convPw1, convPw2, q, k, v, outProj;
+  final _Buffer? convDw, qNorm, kNorm;
+  final int kernelSize, heads, kvHeads, headDim, window;
+}
+
+final class _PreparedAudioLayers {
+  const _PreparedAudioLayers({
+    required this.n,
+    required this.hiddenSize,
+    required this.intermediateSize,
+    required this.eps,
+    required this.postNorm,
+    required this.audioX,
+    required this.normBuf,
+    required this.slot1,
+    required this.slot2,
+    required this.vBuf,
+    required this.ropeBuf,
+    required this.convHist,
+    required this.zeroHist,
+    required this.layers,
+  });
+
+  final int n, hiddenSize, intermediateSize;
+  final double eps;
+  final _Buffer postNorm, audioX, normBuf, slot1, slot2;
+  final _Buffer? vBuf, ropeBuf, convHist, zeroHist;
+  final List<_ResolvedAudioLayer> layers;
+}
+
+/// Executes prepared audio encoder layers one command buffer at a time while
+/// keeping the residual stream resident on the GPU across layers.
+final class GpuAudioRunner {
+  GpuAudioRunner._(this._gpu, this._prepared);
+
+  final GpuLinear _gpu;
+  final _PreparedAudioLayers _prepared;
+  bool _closed = false;
+
+  void _checkOpen() {
+    if (_closed) throw StateError('the GPU audio runner is closed');
+    _gpu._checkOpen();
+  }
+
+  /// Runs layer [index] in one command buffer, updating the resident residual.
+  void runLayer(int index) {
+    _checkOpen();
+    _begin();
+    _gpu._encodeAudioLayer(_prepared, _prepared.layers[index]);
+    if (_commit(1) != 1) throw StateError('GPU command buffer failed');
+  }
+
+  /// Runs the final `post_ln` in one command buffer into the resident buffer.
+  void runPostNorm() {
+    _checkOpen();
+    _begin();
+    _gpu._encodeAudioPostNorm(_prepared);
+    if (_commit(1) != 1) throw StateError('GPU command buffer failed');
+  }
+
+  /// Owned copy of the current resident buffer (`[n, hiddenSize]`).
+  Float32List snapshot() {
+    _checkOpen();
+    return Float32List.fromList(
+      _prepared.audioX.view.sublist(0, _prepared.n * _prepared.hiddenSize),
+    );
+  }
+
+  /// Borrowed view of the current resident buffer (`[n, hiddenSize]`), valid
+  /// until the next GPU call or disposal.
+  Float32List view() {
+    _checkOpen();
+    return Float32List.sublistView(
+      _prepared.audioX.view,
       0,
       _prepared.n * _prepared.hiddenSize,
     );

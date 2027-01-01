@@ -39,6 +39,7 @@ import 'dart:typed_data';
     Int64,
     Int64,
     Int64,
+    Int64,
   )
 >(symbol: 'lab_audio_depthwise', isLeaf: true)
 external void _audioDepthwise(
@@ -50,6 +51,7 @@ external void _audioDepthwise(
   int freq,
   int time,
   int first,
+  int threads,
 );
 
 /// Stride-2 audio convolution in channel, frequency, time order.
@@ -81,6 +83,7 @@ void nativeAudioDepthwise(
     freq,
     time,
     first ? 1 : 0,
+    NativeKernels.instance.threads,
   );
 }
 
@@ -92,6 +95,7 @@ void nativeAudioDepthwise(
     Pointer<Float>,
     Int64,
     Int64,
+    Int64,
   )
 >(symbol: 'lab_audio_pointwise', isLeaf: true)
 external int _audioPointwise(
@@ -101,6 +105,7 @@ external int _audioPointwise(
   Pointer<Float> y,
   int channels,
   int positions,
+  int threads,
 );
 
 /// Channel-major 1x1 convolution. Returns false without Accelerate.
@@ -127,6 +132,7 @@ bool nativeAudioPointwise(
         y.address,
         channels,
         positions,
+        NativeKernels.instance.threads,
       ) ==
       1;
 }
@@ -844,6 +850,12 @@ void nativeVisionSilu(Float32List gate, Float32List up) {
     gate.length,
     NativeKernels.instance.threads,
   );
+}
+
+/// Replaces [x] with SiLU(x), bit-identical to Dart's `x / (1 + exp(-x))`.
+void nativeSiluInPlace(Float32List x) {
+  if (x.isEmpty) return;
+  _visionSilu(x.address, nullptr, x.length, NativeKernels.instance.threads);
 }
 
 @Native<

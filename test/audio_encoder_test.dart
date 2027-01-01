@@ -113,11 +113,82 @@ void main() {
   }, skip: supported ? false : 'native kernels unavailable');
 
   test('GPU encoder products match the official Torch stages', () {
+    final liveBefore = GpuForward.liveBuffers;
     final encoder = Lfm3AudioEncoder.load(path);
-    addTearDown(encoder.close);
-    expect(encoder.useGpu(), isTrue);
-    compare(encoder, oracle);
+    try {
+      expect(encoder.onGpu, isFalse);
+      expect(encoder.useGpu(), isTrue);
+      expect(encoder.onGpu, isTrue);
+      expect(GpuForward.liveBuffers, greaterThan(liveBefore));
+      compare(encoder, oracle);
+      // 1-CB path without capture matches per-layer capture path bit-identically.
+      for (final c in oracle['cases'] as List) {
+        final frames = c['frames'] as int;
+        final features = AudioFeatures.fromLogMel(
+          Float32List.fromList([
+            for (var i = 0; i < 128 * frames; i++)
+              ((i * 17 + i ~/ 5 * 3) % 127 - 63) / 64,
+          ]),
+          frames: frames,
+        );
+        final captured = encoder.encode(features, capture: (_, _) {});
+        final fast = encoder.encode(features);
+        expect(
+          Uint32List.sublistView(fast),
+          orderedEquals(Uint32List.sublistView(captured)),
+          reason: 'frames=$frames',
+        );
+      }
+    } finally {
+      encoder.close();
+    }
+    expect(encoder.onGpu, isFalse);
+    expect(GpuForward.liveBuffers, liveBefore);
   }, skip: supported && gpuStarts ? false : gpuDoesNotStartSkip);
+
+  test('native audio depthwise and unary SiLU match Dart reference', () {
+    final nativeEnc = Lfm3AudioEncoder.load(path, nativeDownsampling: true);
+    final dartEnc = Lfm3AudioEncoder.load(path, nativeDownsampling: false);
+    addTearDown(nativeEnc.close);
+    addTearDown(dartEnc.close);
+    for (final frames in [1, 7, 16, 25]) {
+      final features = AudioFeatures.fromLogMel(
+        Float32List.fromList([
+          for (var i = 0; i < 128 * frames; i++)
+            ((i * 19 + i ~/ 7 * 5) % 127 - 63) / 64,
+        ]),
+        frames: frames,
+      );
+      final a = nativeEnc.encode(features);
+      final b = dartEnc.encode(features);
+      expect(a.length, b.length);
+      for (var i = 0; i < a.length; i++) {
+        expect(a[i], closeTo(b[i], 1e-5 + 1e-5 * b[i].abs()));
+      }
+    }
+    // Check unary nativeSiluInPlace bit-identically across edge values.
+    final v = Float32List.fromList([
+      -100.0,
+      -80.0,
+      -1.5,
+      -0.0,
+      0.0,
+      1e-38,
+      0.5,
+      3.25,
+      80.0,
+      100.0,
+      for (var i = 0; i < 2048; i++) (i - 1024) * 0.037,
+    ]);
+    final ref = Float32List.fromList([
+      for (final x in v) x / (1 + math.exp(-x)),
+    ]);
+    nativeSiluInPlace(v);
+    expect(
+      Uint32List.sublistView(v),
+      orderedEquals(Uint32List.sublistView(ref)),
+    );
+  }, skip: supported ? false : 'native kernels unavailable');
 
   test('validates all tensor shapes and Q4 types before loading matrices', () {
     final variants = [

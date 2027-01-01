@@ -76,12 +76,18 @@ final class Lfm3AudioEncoder {
   final Map<String, NativeQ4Matrix> _matrices;
   final _streams = <Lfm3AudioEncoderStream>{};
   GpuLinear? _gpu;
+  List<GpuAudioLayerSpec>? _gpuLayerSpecs;
   bool _closed = false;
 
-  /// Copies quantized matrices to the GPU for their linear products.
-  /// Returns false where the GPU is unavailable or [int8Inputs] is enabled.
-  /// Call before starting streams and serialize GPU work across isolates
-  /// (see [GpuLinear]). Convolutions, norms and attention stay on the CPU.
+  /// Whether the encoder is using the GPU ([useGpu]).
+  bool get onGpu => _gpu != null;
+
+  /// Moves the audio encoder's quantized layers (1D convolutions, sliding-window
+  /// attention, feed-forward blocks and norms) to the GPU, running complete
+  /// clips in one command buffer with the residual stream kept resident across
+  /// layers. Returns false where the GPU is unavailable or [int8Inputs] is
+  /// enabled. Call before starting streams and serialize GPU work across
+  /// isolates (see [GpuLinear]).
   bool useGpu() {
     if (_closed) throw StateError('Audio encoder is closed');
     if (_gpu != null) return true;
@@ -98,7 +104,12 @@ final class Lfm3AudioEncoder {
         gpu.upload(e.key, e.value);
       }
       for (final e in _floats.entries) {
-        if (e.key.endsWith('.ln2.weight')) {
+        if (e.key == 'a.post_ln.weight' ||
+            e.key.endsWith('.ln1.weight') ||
+            e.key.endsWith('.ln2.weight') ||
+            e.key.endsWith('.conv_dw.weight') ||
+            e.key.endsWith('.attn_q_norm.weight') ||
+            e.key.endsWith('.attn_k_norm.weight')) {
           gpu.uploadVector(e.key, e.value);
         }
       }
@@ -108,6 +119,53 @@ final class Lfm3AudioEncoder {
     }
     _gpu = gpu;
     return true;
+  }
+
+  List<GpuAudioLayerSpec> get _layerSpecs => _gpuLayerSpecs ??= [
+    for (var i = 0; i < config.numLayers; i++)
+      if (config.convLayers[i])
+        GpuAudioLayerSpec.conv(
+          operatorNorm: 'a.blk.$i.ln1.weight',
+          convPw1: 'a.blk.$i.conv_pw1.weight',
+          convDw: 'a.blk.$i.conv_dw.weight',
+          convPw2: 'a.blk.$i.conv_pw2.weight',
+          ffnNorm: 'a.blk.$i.ln2.weight',
+          w1: 'a.blk.$i.ffn_gate.weight',
+          w3: 'a.blk.$i.ffn_up.weight',
+          w2: 'a.blk.$i.ffn_down.weight',
+          kernelSize: 3,
+        )
+      else
+        GpuAudioLayerSpec.attention(
+          operatorNorm: 'a.blk.$i.ln1.weight',
+          q: 'a.blk.$i.attn_q.weight',
+          k: 'a.blk.$i.attn_k.weight',
+          v: 'a.blk.$i.attn_v.weight',
+          qNorm: 'a.blk.$i.attn_q_norm.weight',
+          kNorm: 'a.blk.$i.attn_k_norm.weight',
+          outProj: 'a.blk.$i.attn_out.weight',
+          ffnNorm: 'a.blk.$i.ln2.weight',
+          w1: 'a.blk.$i.ffn_gate.weight',
+          w3: 'a.blk.$i.ffn_up.weight',
+          w2: 'a.blk.$i.ffn_down.weight',
+          heads: config.numHeads,
+          kvHeads: config.numKvHeads,
+          headDim: config.headDim,
+          window: config.window,
+        ),
+  ];
+
+  Float32List _ropeTable(int n) {
+    final d = config.headDim, pair = d ~/ 2;
+    final rope = Rope(const RopeSpec(Lfm3AudioEncoderConfig.ropeTheta, 1), d);
+    final table = Float32List(n * d);
+    for (var t = 0; t < n; t++) {
+      rope.setPosition(t);
+      table
+        ..setAll(t * d, rope.cos)
+        ..setAll(t * d + pair, rope.sin);
+    }
+    return table;
   }
 
   /// Owned [features.encoderTokens, config.projectionSize] projected rows.
@@ -152,47 +210,96 @@ final class Lfm3AudioEncoder {
     final c = config;
     final h = c.hiddenSize;
     emit('downsample', x);
-    for (var layer = 0; layer < c.numLayers; layer++) {
-      final p = 'a.blk.$layer.';
-      final a = _norm(x, '${p}ln1.weight', h);
-      final mixer = c.convLayers[layer]
-          ? _conv(a, p, n, states?[layer])
-          : _attention(a, p, n, states?[layer], position);
-      _add(x, mixer);
-      final ffn = _gpu?.tryVisionFfn(
-        norm: '${p}ln2.weight',
-        w1: '${p}ffn_gate.weight',
-        w3: '${p}ffn_up.weight',
-        w2: '${p}ffn_down.weight',
-        xs: x,
-        n: n,
-        eps: c.normEps,
-      );
-      if (ffn != null) {
-        _add(x, ffn);
-      } else {
-        final b = _norm(x, '${p}ln2.weight', h);
-        final pair = _gpu?.tryApplyGroup(
-          ['${p}ffn_gate.weight', '${p}ffn_up.weight'],
-          b,
-          n,
+    final gpu = _gpu;
+    var ranOnGpu = false;
+    if (states == null && position == 0 && gpu != null) {
+      final hasAttn = c.convLayers.contains(false);
+      final rope = hasAttn ? _ropeTable(n) : null;
+      if (capture == null) {
+        final out = gpu.tryAudioLayers(
+          xs: x,
+          rope: rope,
+          n: n,
+          hiddenSize: h,
+          intermediateSize: c.intermediateSize,
+          eps: c.normEps,
+          postNorm: 'a.post_ln.weight',
+          layers: _layerSpecs,
         );
-        final gate = pair?[0] ?? _linear('${p}ffn_gate', b, n);
-        final up = pair?[1] ?? _linear('${p}ffn_up', b, n);
-        if (NativeKernels.isLoaded && NativeKernels.instance.visionOps) {
-          nativeVisionSilu(gate, up);
-        } else {
-          for (var i = 0; i < gate.length; i++) {
-            gate[i] = gate[i] / (1 + math.exp(-gate[i]));
-            gate[i] *= up[i];
+        if (out != null) {
+          x = out;
+          ranOnGpu = true;
+        }
+      } else {
+        final runner = gpu.startAudioLayers(
+          xs: x,
+          rope: rope,
+          n: n,
+          hiddenSize: h,
+          intermediateSize: c.intermediateSize,
+          eps: c.normEps,
+          postNorm: 'a.post_ln.weight',
+          layers: _layerSpecs,
+        );
+        if (runner != null) {
+          try {
+            for (var layer = 0; layer < c.numLayers; layer++) {
+              runner.runLayer(layer);
+              emit('layer.$layer', runner.snapshot());
+            }
+            runner.runPostNorm();
+            x = runner.snapshot();
+            emit('embedding', x);
+            ranOnGpu = true;
+          } finally {
+            runner.close();
           }
         }
-        _add(x, _linearView('${p}ffn_down', gate, n));
       }
-      emit('layer.$layer', x);
     }
-    x = _norm(x, 'a.post_ln.weight', h);
-    emit('embedding', x);
+    if (!ranOnGpu) {
+      for (var layer = 0; layer < c.numLayers; layer++) {
+        final p = 'a.blk.$layer.';
+        final a = _norm(x, '${p}ln1.weight', h);
+        final mixer = c.convLayers[layer]
+            ? _conv(a, p, n, states?[layer])
+            : _attention(a, p, n, states?[layer], position);
+        _add(x, mixer);
+        final ffn = _gpu?.tryVisionFfn(
+          norm: '${p}ln2.weight',
+          w1: '${p}ffn_gate.weight',
+          w3: '${p}ffn_up.weight',
+          w2: '${p}ffn_down.weight',
+          xs: x,
+          n: n,
+          eps: c.normEps,
+        );
+        if (ffn != null) {
+          _add(x, ffn);
+        } else {
+          final b = _norm(x, '${p}ln2.weight', h);
+          final pair = _gpu?.tryApplyGroup(
+            ['${p}ffn_gate.weight', '${p}ffn_up.weight'],
+            b,
+            n,
+          );
+          final gate = pair?[0] ?? _linear('${p}ffn_gate', b, n);
+          final up = pair?[1] ?? _linear('${p}ffn_up', b, n);
+          if (NativeKernels.isLoaded && NativeKernels.instance.visionOps) {
+            nativeVisionSilu(gate, up);
+          } else {
+            for (var i = 0; i < gate.length; i++) {
+              gate[i] = gate[i] / (1 + math.exp(-gate[i]));
+              gate[i] *= up[i];
+            }
+          }
+          _add(x, _linearView('${p}ffn_down', gate, n));
+        }
+        emit('layer.$layer', x);
+      }
+      x = _norm(x, 'a.post_ln.weight', h);
+      emit('embedding', x);
+    }
     x = _layerNorm(x, h);
     x = _linear('mm.a.mlp.1', x, n, bias: true);
     if (NativeKernels.isLoaded && NativeKernels.instance.visionProjector) {
@@ -439,8 +546,14 @@ final class Lfm3AudioEncoder {
         _dartDepthwise(x, w, b, out, freq, time, first: i == 0);
       }
       x = i == 0 ? out : _pointwise(out, nf, nt, i == 2 ? 3 : 6);
-      for (var j = 0; j < x.length; j++) {
-        x[j] = x[j] / (1 + math.exp(-x[j]));
+      if (nativeDownsampling &&
+          NativeKernels.isLoaded &&
+          NativeKernels.instance.visionOps) {
+        nativeSiluInPlace(x);
+      } else {
+        for (var j = 0; j < x.length; j++) {
+          x[j] = x[j] / (1 + math.exp(-x[j]));
+        }
       }
       freq = nf;
       time = nt;

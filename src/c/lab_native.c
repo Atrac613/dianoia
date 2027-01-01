@@ -349,49 +349,127 @@ LAB_EXPORT int64_t lab_gemv_accelerate(const float* w, const float* x, float* y,
 #endif
 }
 
-// The audio stem's 3x3 stride-2 convolutions in [channel, frequency, time]
-// order. The first layer shares the single mel channel across filters.
-LAB_EXPORT void lab_audio_depthwise(const float* x, const float* w,
-                                    const float* bias, float* y, int64_t channels,
-                                    int64_t freq, int64_t time, int64_t first) {
+typedef void (*VisionChunk)(const void*, int64_t, int64_t);
+static void vision_parallel(int64_t threads, int64_t tasks, VisionChunk fn, const void* job);
+
+typedef struct {
+  const float *x, *w, *bias;
+  float* y;
+  int64_t channels, freq, time, first;
+} AudioDepthwiseJob;
+
+static void audio_depthwise_chunk(const void* data, int64_t chunk, int64_t chunks) {
+  const AudioDepthwiseJob* j = (const AudioDepthwiseJob*)data;
+  const int64_t c0 = j->channels * chunk / chunks;
+  const int64_t c1 = j->channels * (chunk + 1) / chunks;
+  const int64_t freq = j->freq, time = j->time;
   const int64_t nf = (freq + 1) / 2, nt = (time + 1) / 2;
-  for (int64_t c = 0; c < channels; c++) {
-    const float* input = x + (first ? 0 : c * freq * time);
-    const float* filter = w + c * 9;
+  for (int64_t c = c0; c < c1; c++) {
+    const float* input = j->x + (j->first ? 0 : c * freq * time);
+    const float* flt = j->w + c * 9;
+    const float b = j->bias[c];
+    const double w00 = flt[0], w01 = flt[1], w02 = flt[2];
+    const double w10 = flt[3], w11 = flt[4], w12 = flt[5];
+    const double w20 = flt[6], w21 = flt[7], w22 = flt[8];
     for (int64_t f = 0; f < nf; f++) {
-      for (int64_t t = 0; t < nt; t++) {
-        double sum = 0;
-        for (int64_t ky = 0; ky < 3; ky++) {
-          const int64_t sy = 2 * f + ky - 1;
-          if (sy < 0 || sy >= freq) continue;
-          for (int64_t kx = 0; kx < 3; kx++) {
-            const int64_t st = 2 * t + kx - 1;
-            if (st >= 0 && st < time)
-              sum += (double)input[sy * time + st] * filter[ky * 3 + kx];
-          }
+      const int64_t sy0 = 2 * f - 1, sy1 = 2 * f, sy2 = 2 * f + 1;
+      const float* r0 = sy0 >= 0 && sy0 < freq ? input + sy0 * time : NULL;
+      const float* r1 = sy1 >= 0 && sy1 < freq ? input + sy1 * time : NULL;
+      const float* r2 = sy2 >= 0 && sy2 < freq ? input + sy2 * time : NULL;
+      float* dst = j->y + (c * nf + f) * nt;
+      // Left boundary (t = 0) and right boundary (t = nt - 1) check kx bounds.
+      for (int64_t edge = 0; edge < 2; edge++) {
+        const int64_t t = edge == 0 ? 0 : nt - 1;
+        if (edge == 1 && nt <= 1) break;
+        const int64_t st = 2 * t;
+        double sum = 0.0;
+        if (r0) {
+          if (st - 1 >= 0 && st - 1 < time) sum += (double)r0[st - 1] * w00;
+          if (st >= 0 && st < time) sum += (double)r0[st] * w01;
+          if (st + 1 >= 0 && st + 1 < time) sum += (double)r0[st + 1] * w02;
         }
-        // Dart rounds the product sum to float32 before adding the bias.
-        y[(c * nf + f) * nt + t] = (float)sum + bias[c];
+        if (r1) {
+          if (st - 1 >= 0 && st - 1 < time) sum += (double)r1[st - 1] * w10;
+          if (st >= 0 && st < time) sum += (double)r1[st] * w11;
+          if (st + 1 >= 0 && st + 1 < time) sum += (double)r1[st + 1] * w12;
+        }
+        if (r2) {
+          if (st - 1 >= 0 && st - 1 < time) sum += (double)r2[st - 1] * w20;
+          if (st >= 0 && st < time) sum += (double)r2[st] * w21;
+          if (st + 1 >= 0 && st + 1 < time) sum += (double)r2[st + 1] * w22;
+        }
+        dst[t] = (float)sum + b;
+      }
+      // Interior t in [1, nt - 2]: 2*t - 1 >= 1 and 2*t + 1 < time always hold.
+      for (int64_t t = 1; t < nt - 1; t++) {
+        const int64_t st = 2 * t;
+        double sum = 0.0;
+        if (r0) {
+          sum += (double)r0[st - 1] * w00;
+          sum += (double)r0[st] * w01;
+          sum += (double)r0[st + 1] * w02;
+        }
+        if (r1) {
+          sum += (double)r1[st - 1] * w10;
+          sum += (double)r1[st] * w11;
+          sum += (double)r1[st + 1] * w12;
+        }
+        if (r2) {
+          sum += (double)r2[st - 1] * w20;
+          sum += (double)r2[st] * w21;
+          sum += (double)r2[st + 1] * w22;
+        }
+        dst[t] = (float)sum + b;
       }
     }
   }
 }
 
+// The audio stem's 3x3 stride-2 convolutions in [channel, frequency, time]
+// order. The first layer shares the single mel channel across filters.
+LAB_EXPORT void lab_audio_depthwise(const float* x, const float* w,
+                                    const float* bias, float* y, int64_t channels,
+                                    int64_t freq, int64_t time, int64_t first,
+                                    int64_t threads) {
+  const AudioDepthwiseJob job = {x, w, bias, y, channels, freq, time, first};
+  vision_parallel(threads, channels, audio_depthwise_chunk, &job);
+}
+
+#ifdef __APPLE__
+typedef struct {
+  float* y;
+  const float* bias;
+  int64_t channels, positions;
+} AudioBiasJob;
+
+static void audio_bias_chunk(const void* data, int64_t chunk, int64_t chunks) {
+  const AudioBiasJob* j = (const AudioBiasJob*)data;
+  const int64_t r0 = j->channels * chunk / chunks;
+  const int64_t r1 = j->channels * (chunk + 1) / chunks;
+  const int64_t n = j->positions;
+  for (int64_t row = r0; row < r1; row++) {
+    const float b = j->bias[row];
+    float* dst = j->y + row * n;
+    for (int64_t i = 0; i < n; i++) dst[i] += b;
+  }
+}
+#endif
+
 // A 1x1 convolution is W[channels, channels] * X[channels, positions].
 // Accelerate consumes the channel-major feature map directly.
 LAB_EXPORT int64_t lab_audio_pointwise(const float* x, const float* w,
                                         const float* bias, float* y,
-                                        int64_t channels, int64_t positions) {
+                                        int64_t channels, int64_t positions,
+                                        int64_t threads) {
 #ifdef __APPLE__
   const int c = (int)channels, n = (int)positions;
   cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, c, n, c, 1.0f,
               w, c, x, n, 0.0f, y, n);
-  for (int64_t row = 0; row < channels; row++) {
-    for (int64_t i = 0; i < positions; i++) y[row * positions + i] += bias[row];
-  }
+  const AudioBiasJob job = {y, bias, channels, positions};
+  vision_parallel(threads, channels, audio_bias_chunk, &job);
   return 1;
 #else
-  (void)x; (void)w; (void)bias; (void)y; (void)channels; (void)positions;
+  (void)x; (void)w; (void)bias; (void)y; (void)channels; (void)positions; (void)threads;
   return 0;
 #endif
 }
@@ -589,8 +667,6 @@ LAB_EXPORT void lab_gemv_q8(const int8_t* qs, const float* scales, const float* 
 // ---------------------------------------------------------------- vision
 // Each chunk owns disjoint output rows. The Dart caller supplies the same
 // raster-to-token permutation as the reference encoder.
-typedef void (*VisionChunk)(const void*, int64_t, int64_t);
-
 static void vision_parallel(int64_t threads, int64_t tasks, VisionChunk fn, const void* job) {
   if (threads <= 1 || tasks <= 1) {
     fn(job, 0, 1);
@@ -803,7 +879,7 @@ static void vision_gate_scalar(float* gate, const float* up, int64_t count) {
     const double x = gate[i];
     // Dart stores the SiLU in a Float32List before multiplying by up.
     const float silu = (float)(x / (1.0 + exp(-x)));
-    gate[i] = silu * up[i];
+    gate[i] = up ? silu * up[i] : silu;
   }
 }
 
@@ -833,7 +909,7 @@ static void vision_gate_chunk(const void* job, int64_t chunk, int64_t chunks) {
   for (int64_t start = begin; start < end; start += TILE) {
     const int count = end - start < TILE ? (int)(end - start) : TILE;
     float* gate = g->gate + start;
-    const float* up = g->up + start;
+    const float* up = g->up ? g->up + start : NULL;
     int retry = 0;
     for (int i = 0; i < count; i++) {
       input[i] = -(double)gate[i];
@@ -849,12 +925,14 @@ static void vision_gate_chunk(const void* job, int64_t chunk, int64_t chunks) {
     }
     if (retry) {
       vision_gate_scalar(gate, up, count);
-    } else {
+    } else if (up) {
       for (int i = 0; i < count; i++) gate[i] = (float)result[i] * up[i];
+    } else {
+      for (int i = 0; i < count; i++) gate[i] = (float)result[i];
     }
   }
 #else
-  vision_gate_scalar(g->gate + begin, g->up + begin, end - begin);
+  vision_gate_scalar(g->gate + begin, g->up ? g->up + begin : NULL, end - begin);
 #endif
 }
 
