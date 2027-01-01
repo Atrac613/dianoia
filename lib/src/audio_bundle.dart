@@ -169,11 +169,13 @@ Future<void> validateAudioBundle(
   void Function()? check,
 }) async {
   final files = _manifest(directory, sources, audio);
-  for (final name in files.keys.cast<String>()) {
-    final hash = await sha256OfFile(File('$directory/$name'), check: check);
-    if (hash != files[name]['sha256']) {
-      throw FormatException('Audio bundle hash differs: $name');
-    }
-  }
-  check?.call();
+  await verifySha256Files(
+    directory,
+    {
+      for (final name in files.keys.cast<String>())
+        name: files[name]['sha256'] as String,
+    },
+    'Audio bundle hash differs',
+    check: check,
+  );
 }

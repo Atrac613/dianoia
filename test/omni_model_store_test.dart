@@ -169,6 +169,40 @@ void main() {
     final tokenizer = BpeTokenizer.load('$bundle/language');
     final config = loadOmniVisionConfig('$bundle/omni_config.json', tokenizer);
     loadVisionEncoderGguf('$bundle/omni.gguf', config).close();
+
+    // Cancellation during parallel verification propagates cleanly.
+    var calls = 0;
+    await expectLater(
+      validateOmniBundle(
+        bundle,
+        spec.files,
+        spec.mmproj.name,
+        check: () {
+          if (++calls == 2) throw StateError('cancelled');
+        },
+      ),
+      throwsStateError,
+    );
+
+    // Corrupting a secondary file verified in the worker isolate fails cleanly.
+    final mmprojFile = File('$bundle/omni.gguf');
+    final mmprojBytes = mmprojFile.readAsBytesSync();
+    mmprojBytes[mmprojBytes.length - 1] ^= 1;
+    mmprojFile.writeAsBytesSync(mmprojBytes);
+    await expectLater(
+      validateOmniBundle(bundle, spec.files, spec.mmproj.name),
+      throwsA(
+        isA<FormatException>().having(
+          (e) => e.message,
+          'message',
+          contains('omni.gguf'),
+        ),
+      ),
+    );
+    mmprojBytes[mmprojBytes.length - 1] ^= 1;
+    mmprojFile.writeAsBytesSync(mmprojBytes);
+
+    // Corrupting the primary cache verified on the caller isolate also fails.
     final cache = File('$bundle/language/lfm3-q4.cache');
     final data = cache.readAsBytesSync();
     data[data.length - 1] ^= 1;

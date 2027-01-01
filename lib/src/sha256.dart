@@ -9,6 +9,7 @@ library;
 import 'dart:convert';
 import 'dart:ffi';
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart' as crypto;
@@ -152,5 +153,73 @@ Future<String> sha256OfFile(
     }
   } finally {
     await input.close();
+  }
+}
+
+/// Verifies every `(relativePath, expectedSha256)` entry under [directory].
+///
+/// The largest file is hashed on the caller isolate so [check] runs before
+/// each megabyte; remaining files are hashed in parallel on a worker isolate.
+/// Waits for the worker isolate to close its files even on failure or
+/// cancellation. Throws [FormatException] prefixed with [errorPrefix] when any
+/// digest differs.
+Future<void> verifySha256Files(
+  String directory,
+  Map<String, String> expected,
+  String errorPrefix, {
+  void Function()? check,
+}) async {
+  check?.call();
+  if (expected.isEmpty) return;
+  late String primary;
+  var maxBytes = -1;
+  for (final name in expected.keys) {
+    final size = File('$directory/$name').lengthSync();
+    if (size > maxBytes) {
+      maxBytes = size;
+      primary = name;
+    }
+  }
+  final rest = <String, String>{
+    for (final e in expected.entries)
+      if (e.key != primary) e.key: e.value,
+  };
+  Object? workerError;
+  StackTrace? workerStack;
+  final worker = rest.isEmpty
+      ? Future<void>.value()
+      : Isolate.run(
+          () => _verifySequential(directory, rest, errorPrefix),
+        ).then<void>(
+          (_) {},
+          onError: (Object error, StackTrace stack) {
+            workerError = error;
+            workerStack = stack;
+          },
+        );
+  try {
+    final hash = await sha256OfFile(File('$directory/$primary'), check: check);
+    if (hash != expected[primary]) {
+      throw FormatException('$errorPrefix: $primary');
+    }
+  } finally {
+    await worker;
+  }
+  if (workerError != null) {
+    Error.throwWithStackTrace(workerError!, workerStack!);
+  }
+  check?.call();
+}
+
+Future<void> _verifySequential(
+  String directory,
+  Map<String, String> expected,
+  String errorPrefix,
+) async {
+  for (final e in expected.entries) {
+    final hash = await sha256OfFile(File('$directory/${e.key}'));
+    if (hash != e.value) {
+      throw FormatException('$errorPrefix: ${e.key}');
+    }
   }
 }
