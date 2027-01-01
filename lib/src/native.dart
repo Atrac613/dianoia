@@ -1187,6 +1187,89 @@ Uint8List nativeVisionResizeRgb(
   return out;
 }
 
+@Native<
+  Void Function(
+    Pointer<Float>,
+    Int64,
+    Pointer<Float>,
+    Pointer<Int32>,
+    Pointer<Int32>,
+    Pointer<Float>,
+    Pointer<Float>,
+    Int64,
+    Int64,
+    Int64,
+    Int64,
+  )
+>(symbol: 'lab_audio_log_mel', isLeaf: true)
+external void _audioLogMel(
+  Pointer<Float> pcm,
+  int pcmLen,
+  Pointer<Float> window,
+  Pointer<Int32> filterStarts,
+  Pointer<Int32> filterOffsets,
+  Pointer<Float> filterWeights,
+  Pointer<Float> out,
+  int frames,
+  int melBins,
+  int hopSize,
+  int threads,
+);
+
+/// Extracts normalized log-mel features for 400-sample frames in native
+/// threads using a 400-point mixed-radix FFT and sparse mel filter bank.
+Float32List nativeAudioLogMel(
+  Float32List pcm, {
+  required Float32List window,
+  required Int32List filterStarts,
+  required Int32List filterOffsets,
+  required Float32List filterWeights,
+  required int frames,
+  required int hopSize,
+}) {
+  const windowSize = 400;
+  const bins = windowSize ~/ 2 + 1;
+  final melBins = filterStarts.length;
+  if (frames < 0 ||
+      hopSize <= 0 ||
+      melBins <= 0 ||
+      window.length != windowSize ||
+      filterOffsets.length != melBins + 1 ||
+      filterOffsets[0] != 0 ||
+      filterOffsets[melBins] != filterWeights.length) {
+    throw ArgumentError('audio log-mel: bad shapes');
+  }
+  for (var m = 0; m < melBins; m++) {
+    final lo = filterOffsets[m], hi = filterOffsets[m + 1];
+    final count = hi - lo;
+    final start = filterStarts[m];
+    if (count < 0 ||
+        hi > filterWeights.length ||
+        start < 0 ||
+        start + count > bins) {
+      throw ArgumentError('audio log-mel: filter entry $m out of range');
+    }
+  }
+  if (frames == 0) return Float32List(0);
+  final pcmBuf = pcm.isEmpty ? Float32List(1) : pcm;
+  final weightsBuf = filterWeights.isEmpty ? Float32List(1) : filterWeights;
+  final out = Float32List(melBins * frames);
+  _audioLogMel(
+    pcmBuf.address,
+    pcm.length,
+    window.address,
+    filterStarts.address,
+    filterOffsets.address,
+    weightsBuf.address,
+    out.address,
+    frames,
+    melBins,
+    hopSize,
+    NativeKernels.instance.threads,
+  );
+  return out;
+}
+
 /// Process-wide settings of the native kernels.
 final class NativeKernels {
   NativeKernels._(
@@ -1201,6 +1284,7 @@ final class NativeKernels {
     this.visionRope,
     this.visionProjector,
     this.visionResize,
+    this.audioFeatures,
   );
 
   static NativeKernels? _instance;
@@ -1250,6 +1334,7 @@ final class NativeKernels {
       supports('lab_vision_rope'),
       supports('lab_vision_layer_norm') && supports('lab_vision_gelu'),
       supports('lab_vision_resize_rgb'),
+      supports('lab_audio_log_mel'),
     );
   }
 
@@ -1319,6 +1404,9 @@ final class NativeKernels {
 
   /// Whether the library includes the separable RGB image resize kernel.
   final bool visionResize;
+
+  /// Whether the library includes the 400-point FFT log-mel audio kernel.
+  final bool audioFeatures;
 
   // Input-quantization scratch, grown on demand.
   Pointer<Int8> _xq = nullptr;

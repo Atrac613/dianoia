@@ -105,9 +105,10 @@ An empty clip produces one silent frame, matching the official extractor.
 Finalized streams reject further calls. Invalid chunks do not consume state.
 These are feature-extraction states, not audio-encoder streaming caches.
 
-The current direct DFT is a correctness reference. It has not been benchmarked
-for realtime microphone input. FFT/native acceleration can replace it after
-parity is established, while keeping the feature pipeline in Dart.
+The frontend computes each 400-sample frame with a 400-point real-input
+mixed-radix FFT (200-point complex FFT factored as 8 × 5 × 5) and sparse
+Slaney mel filter bank. When native kernels are loaded, `lab_audio_log_mel`
+runs frames in parallel in C; otherwise Dart runs the same mixed-radix FFT.
 
 ## Streaming encoder
 

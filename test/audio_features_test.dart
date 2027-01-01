@@ -144,4 +144,121 @@ void main() {
       orderedEquals(b.add(pcm.sublist(300), samplingRate: 16000).values),
     );
   });
+
+  group(
+    'native log-mel kernel',
+    skip: !NativeKernels.isAvailable ? 'requires native kernels' : null,
+    () {
+      late final Map<String, Float32List> dartRefs;
+
+      setUpAll(() {
+        // Capture Dart FFT outputs before loading native kernels.
+        dartRefs = {
+          for (final c in fixture['cases'] as List)
+            c['name'] as String: frontend
+                .extract(
+                  samples(c['samples'] as int, silence: c['name'] == 'silence'),
+                  samplingRate: 16000,
+                )
+                .values,
+          'parallel_40': frontend
+              .extract(samples(160 * 39 + 400), samplingRate: 16000)
+              .values,
+        };
+        if (!NativeKernels.isLoaded) NativeKernels.load(null);
+      });
+
+      test('matches official torch oracle and Dart FFT across all cases', () {
+        expect(NativeKernels.instance.audioFeatures, isTrue);
+        for (final c in fixture['cases'] as List) {
+          final name = c['name'] as String;
+          final result = frontend.extract(
+            samples(c['samples'] as int, silence: name == 'silence'),
+            samplingRate: 16000,
+          );
+          final expected = (c['values'] as List).cast<num>();
+          final dart = dartRefs[name]!;
+          expect(result.values.length, expected.length);
+          for (var i = 0; i < expected.length; i++) {
+            expect(result.values[i], closeTo(expected[i], 2e-5));
+            expect(result.values[i], closeTo(dart[i], 1e-6));
+          }
+        }
+      });
+
+      test(
+        'parallel multi-frame path matches Dart FFT and streaming equals batch',
+        () {
+          final pcm = samples(160 * 39 + 400);
+          final batch = frontend.extract(pcm, samplingRate: 16000);
+          final dart = dartRefs['parallel_40']!;
+          expect(batch.frames, 40);
+          for (var i = 0; i < batch.values.length; i++) {
+            expect(batch.values[i], closeTo(dart[i], 1e-6));
+          }
+          final stream = frontend.startStream();
+          final chunks = <AudioFeatures>[];
+          for (var start = 0; start < pcm.length; start += 333) {
+            final end = (start + 333).clamp(0, pcm.length);
+            chunks.add(
+              stream.add(pcm.sublist(start, end), samplingRate: 16000),
+            );
+          }
+          chunks.add(stream.finish());
+          final joined = <double>[];
+          for (var m = 0; m < 128; m++) {
+            for (final chunk in chunks) {
+              joined.addAll(
+                chunk.values.sublist(m * chunk.frames, (m + 1) * chunk.frames),
+              );
+            }
+          }
+          expect(joined, orderedEquals(batch.values));
+        },
+      );
+
+      test('validates arguments and handles empty frame counts', () {
+        final window = Float32List(400);
+        final starts = Int32List(2);
+        final offsets = Int32List.fromList([0, 1, 2]);
+        final weights = Float32List.fromList([1.0, 1.0]);
+        expect(
+          nativeAudioLogMel(
+            Float32List(0),
+            window: window,
+            filterStarts: starts,
+            filterOffsets: offsets,
+            filterWeights: weights,
+            frames: 0,
+            hopSize: 160,
+          ),
+          isEmpty,
+        );
+        expect(
+          () => nativeAudioLogMel(
+            Float32List(400),
+            window: Float32List(399),
+            filterStarts: starts,
+            filterOffsets: offsets,
+            filterWeights: weights,
+            frames: 1,
+            hopSize: 160,
+          ),
+          throwsArgumentError,
+        );
+        expect(
+          () => nativeAudioLogMel(
+            Float32List(400),
+            window: window,
+            filterStarts: Int32List.fromList([201, 0]),
+            filterOffsets: offsets,
+            filterWeights: weights,
+            frames: 1,
+            hopSize: 160,
+          ),
+          throwsArgumentError,
+        );
+      });
+    },
+  );
 }

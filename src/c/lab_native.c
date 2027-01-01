@@ -1050,6 +1050,240 @@ LAB_EXPORT void lab_vision_resize_rgb(const uint8_t* src, uint8_t* dst, const in
   }
 }
 
+// ---------------------------------------------------------------- audio log-mel
+//
+// 400-point real-input FFT via 200-point complex FFT (200 = 8 * 5 * 5) in
+// double precision, followed by sparse Slaney mel filter accumulation and
+// (log10(max(energy, 1e-12)) + 4) / 4. Matches Lfm3AudioFrontend._extract.
+
+static inline void fft8(const double* in_r, const double* in_i, int64_t stride, double* out_r,
+                        double* out_i) {
+  static const double kSqrtHalf = 0.70710678118654752440084436210485;
+  const double a0r = in_r[0], a0i = in_i[0];
+  const double a1r = in_r[1 * stride], a1i = in_i[1 * stride];
+  const double a2r = in_r[2 * stride], a2i = in_i[2 * stride];
+  const double a3r = in_r[3 * stride], a3i = in_i[3 * stride];
+  const double a4r = in_r[4 * stride], a4i = in_i[4 * stride];
+  const double a5r = in_r[5 * stride], a5i = in_i[5 * stride];
+  const double a6r = in_r[6 * stride], a6i = in_i[6 * stride];
+  const double a7r = in_r[7 * stride], a7i = in_i[7 * stride];
+
+  // Even 4-point DFT: (a0, a2, a4, a6)
+  const double et0r = a0r + a4r, et0i = a0i + a4i;
+  const double et1r = a0r - a4r, et1i = a0i - a4i;
+  const double et2r = a2r + a6r, et2i = a2i + a6i;
+  const double et3r = a2r - a6r, et3i = a2i - a6i;
+  const double e0r = et0r + et2r, e0i = et0i + et2i;
+  const double e2r = et0r - et2r, e2i = et0i - et2i;
+  const double e1r = et1r + et3i, e1i = et1i - et3r;
+  const double e3r = et1r - et3i, e3i = et1i + et3r;
+
+  // Odd 4-point DFT: (a1, a3, a5, a7)
+  const double ot0r = a1r + a5r, ot0i = a1i + a5i;
+  const double ot1r = a1r - a5r, ot1i = a1i - a5i;
+  const double ot2r = a3r + a7r, ot2i = a3i + a7i;
+  const double ot3r = a3r - a7r, ot3i = a3i - a7i;
+  const double o0r = ot0r + ot2r, o0i = ot0i + ot2i;
+  const double o2r = ot0r - ot2r, o2i = ot0i - ot2i;
+  const double o1r = ot1r + ot3i, o1i = ot1i - ot3r;
+  const double o3r = ot1r - ot3i, o3i = ot1i + ot3r;
+
+  // Combine with W_8^k = exp(-i * pi * k / 4)
+  out_r[0] = e0r + o0r;
+  out_i[0] = e0i + o0i;
+  out_r[4] = e0r - o0r;
+  out_i[4] = e0i - o0i;
+
+  const double w1r = kSqrtHalf * (o1r + o1i);
+  const double w1i = kSqrtHalf * (o1i - o1r);
+  out_r[1] = e1r + w1r;
+  out_i[1] = e1i + w1i;
+  out_r[5] = e1r - w1r;
+  out_i[5] = e1i - w1i;
+
+  const double w2r = o2i;
+  const double w2i = -o2r;
+  out_r[2] = e2r + w2r;
+  out_i[2] = e2i + w2i;
+  out_r[6] = e2r - w2r;
+  out_i[6] = e2i - w2i;
+
+  const double w3r = kSqrtHalf * (o3i - o3r);
+  const double w3i = kSqrtHalf * (-o3r - o3i);
+  out_r[3] = e3r + w3r;
+  out_i[3] = e3i + w3i;
+  out_r[7] = e3r - w3r;
+  out_i[7] = e3i - w3i;
+}
+
+static inline void fft5(const double* in_r, const double* in_i, int64_t stride, double* out_r,
+                        double* out_i) {
+  static const double kC1 = 0.30901699437494742410229341718282;
+  static const double kC2 = -0.80901699437494742410229341718282;
+  static const double kS1 = 0.95105651629515357211643933337938;
+  static const double kS2 = 0.58778525229247312916870595463907;
+  const double v0r = in_r[0], v0i = in_i[0];
+  const double v1r = in_r[1 * stride], v1i = in_i[1 * stride];
+  const double v2r = in_r[2 * stride], v2i = in_i[2 * stride];
+  const double v3r = in_r[3 * stride], v3i = in_i[3 * stride];
+  const double v4r = in_r[4 * stride], v4i = in_i[4 * stride];
+
+  const double t1r = v1r + v4r, t1i = v1i + v4i;
+  const double t2r = v2r + v3r, t2i = v2i + v3i;
+  const double d1r = v1r - v4r, d1i = v1i - v4i;
+  const double d2r = v2r - v3r, d2i = v2i - v3i;
+
+  out_r[0] = v0r + t1r + t2r;
+  out_i[0] = v0i + t1i + t2i;
+
+  const double m1r = v0r + kC1 * t1r + kC2 * t2r;
+  const double m1i = v0i + kC1 * t1i + kC2 * t2i;
+  const double m2r = v0r + kC2 * t1r + kC1 * t2r;
+  const double m2i = v0i + kC2 * t1i + kC1 * t2i;
+
+  const double u1r = kS1 * d1i + kS2 * d2i;
+  const double u1i = -(kS1 * d1r + kS2 * d2r);
+  const double u2r = kS2 * d1i - kS1 * d2i;
+  const double u2i = -(kS2 * d1r - kS1 * d2r);
+
+  out_r[1] = m1r + u1r;
+  out_i[1] = m1i + u1i;
+  out_r[4] = m1r - u1r;
+  out_i[4] = m1i - u1i;
+  out_r[2] = m2r + u2r;
+  out_i[2] = m2i + u2i;
+  out_r[3] = m2r - u2r;
+  out_i[3] = m2i - u2i;
+}
+
+typedef struct {
+  const float *pcm, *window, *filter_weights;
+  const int32_t *filter_starts, *filter_offsets;
+  const double *tw_cos, *tw_sin;
+  float* out;
+  int64_t pcm_len, frames, mel_bins, hop_size;
+} AudioLogMel;
+
+static void audio_log_mel_chunk(const void* job, int64_t chunk, int64_t chunks) {
+  const AudioLogMel* a = (const AudioLogMel*)job;
+  const int64_t end = a->frames * (chunk + 1) / chunks;
+  const double *tw_cos = a->tw_cos, *tw_sin = a->tw_sin;
+  double zr[200], zi[200], t1r[200], t1i[200], t2r[200], t2i[200];
+  float power[201];
+  for (int64_t t = a->frames * chunk / chunks; t < end; t++) {
+    const int64_t base = t * a->hop_size;
+    for (int64_t n = 0; n < 200; n++) {
+      const int64_t s0 = base + 2 * n;
+      const int64_t s1 = s0 + 1;
+      const float x0 = s0 < a->pcm_len ? a->pcm[s0] * a->window[2 * n] : 0.0f;
+      const float x1 = s1 < a->pcm_len ? a->pcm[s1] * a->window[2 * n + 1] : 0.0f;
+      zr[n] = (double)x0;
+      zi[n] = (double)x1;
+    }
+
+    // Stage 1: 25 radix-8 DFTs across stride 25, then W_200^(C * n0).
+    for (int64_t n0 = 0; n0 < 25; n0++) {
+      double ur[8], ui[8];
+      fft8(zr + n0, zi + n0, 25, ur, ui);
+      t1r[n0 * 8] = ur[0];
+      t1i[n0 * 8] = ui[0];
+      for (int64_t c = 1; c < 8; c++) {
+        const int64_t idx = ((c * n0) % 200) * 2;
+        const double wr = tw_cos[idx], wi = -tw_sin[idx];
+        t1r[n0 * 8 + c] = ur[c] * wr - ui[c] * wi;
+        t1i[n0 * 8 + c] = ur[c] * wi + ui[c] * wr;
+      }
+    }
+
+    // Stage 2: 40 radix-5 DFTs across b (stride 40 in t1), then W_25^(B * a).
+    for (int64_t a_idx = 0; a_idx < 5; a_idx++) {
+      for (int64_t c = 0; c < 8; c++) {
+        double vr[5], vi[5];
+        fft5(t1r + a_idx * 8 + c, t1i + a_idx * 8 + c, 40, vr, vi);
+        t2r[c * 5 + a_idx] = vr[0];
+        t2i[c * 5 + a_idx] = vi[0];
+        for (int64_t b = 1; b < 5; b++) {
+          const int64_t idx = ((b * a_idx * 8) % 200) * 2;
+          const double wr = tw_cos[idx], wi = -tw_sin[idx];
+          const int64_t dst = (b * 8 + c) * 5 + a_idx;
+          t2r[dst] = vr[b] * wr - vi[b] * wi;
+          t2i[dst] = vr[b] * wi + vi[b] * wr;
+        }
+      }
+    }
+
+    // Stage 3: 40 radix-5 DFTs across a (contiguous in t2), writing Z[C + 8*B + 40*A].
+    for (int64_t b = 0; b < 5; b++) {
+      for (int64_t c = 0; c < 8; c++) {
+        double wr[5], wi[5];
+        const int64_t src = (b * 8 + c) * 5;
+        fft5(t2r + src, t2i + src, 1, wr, wi);
+        for (int64_t a_idx = 0; a_idx < 5; a_idx++) {
+          const int64_t k = c + 8 * b + 40 * a_idx;
+          zr[k] = wr[a_idx];
+          zi[k] = wi[a_idx];
+        }
+      }
+    }
+
+    // Unpack 200-point complex Z into 201 real-DFT power spectrum bins.
+    const double dc = zr[0] + zi[0];
+    const double nyq = zr[0] - zi[0];
+    power[0] = (float)(dc * dc);
+    power[200] = (float)(nyq * nyq);
+    power[100] = (float)(zr[100] * zr[100] + zi[100] * zi[100]);
+    for (int64_t k = 1; k < 100; k++) {
+      const int64_t k2 = 200 - k;
+      const double ar = zr[k], ai = zi[k];
+      const double br = zr[k2], bi = -zi[k2];
+      const double er = 0.5 * (ar + br), ei = 0.5 * (ai + bi);
+      const double or_ = 0.5 * (ai - bi), oi = -0.5 * (ar - br);
+      const double wr = tw_cos[k], wi = -tw_sin[k];
+      const double tr = wr * or_ - wi * oi;
+      const double ti = wr * oi + wi * or_;
+      const double xkr = er + tr, xki = ei + ti;
+      const double x2r = er - tr, x2i = ei - ti;
+      power[k] = (float)(xkr * xkr + xki * xki);
+      power[k2] = (float)(x2r * x2r + x2i * x2i);
+    }
+
+    for (int64_t m = 0; m < a->mel_bins; m++) {
+      const int64_t start = a->filter_starts[m];
+      const int64_t lo = a->filter_offsets[m];
+      const int64_t count = a->filter_offsets[m + 1] - lo;
+      const float* w = a->filter_weights + lo;
+      double energy = 0.0;
+      for (int64_t j = 0; j < count; j++) {
+        energy += (double)w[j] * (double)power[start + j];
+      }
+      const double log_val = energy <= 1e-12 ? -12.0 : log10(energy);
+      a->out[m * a->frames + t] = (float)((log_val + 4.0) * 0.25);
+    }
+  }
+}
+
+LAB_EXPORT void lab_audio_log_mel(const float* pcm, int64_t pcm_len, const float* window,
+                                  const int32_t* filter_starts, const int32_t* filter_offsets,
+                                  const float* filter_weights, float* out, int64_t frames,
+                                  int64_t mel_bins, int64_t hop_size, int64_t threads) {
+  if (frames <= 0 || mel_bins <= 0) return;
+  static const double kTwoPi = 6.283185307179586476925286766559;
+  double tw_cos[400], tw_sin[400];
+  for (int64_t i = 0; i < 400; i++) {
+    const double angle = kTwoPi * (double)i / 400.0;
+    tw_cos[i] = cos(angle);
+    tw_sin[i] = sin(angle);
+  }
+  const AudioLogMel job = {pcm,      window,   filter_weights, filter_starts, filter_offsets,
+                           tw_cos,   tw_sin,   out,            pcm_len,       frames,
+                           mel_bins, hop_size};
+  if (frames < 16 || threads <= 1) {
+    audio_log_mel_chunk(&job, 0, 1);
+  } else {
+    vision_parallel(threads, frames, audio_log_mel_chunk, &job);
+  }
+}
+
 // ---------------------------------------------------------------- attention
 //
 // Grouped-query attention for a chunk of n tokens at positions
