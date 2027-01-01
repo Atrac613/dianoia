@@ -181,6 +181,21 @@ external void _matmulQ4(
 );
 
 @Native<
+  Void Function(Int64, Int64, Int64, Int64, Int64, Int64, Int64, Int64, Int64)
+>(symbol: 'lab_gpu_enc_matmul_f32', isLeaf: true)
+external void _matmulF32(
+  int w,
+  int wOffset,
+  int x,
+  int xOffset,
+  int y,
+  int yOffset,
+  int rows,
+  int cols,
+  int n,
+);
+
+@Native<
   Void Function(
     Int64,
     Int64,
@@ -1738,6 +1753,7 @@ final class GpuLinear {
   static GpuLinear? start() => _init() == 1 ? GpuLinear._() : null;
 
   final _matrices = <String, _Matrix>{};
+  final _f32Matrices = <String, _F32Matrix>{};
   final _vectors = <String, _Buffer>{};
   final _owned = <int>[];
   // Shared buffers wrapped from a mapped file stay alive until dispose().
@@ -1842,6 +1858,47 @@ final class GpuLinear {
       _release(previous.handle);
     }
     _vectors[name] = buffer;
+  }
+
+  /// Copies a 2D float32 matrix (`[rows, cols]`, `cols` a multiple of 4) into
+  /// a GPU buffer under [name].
+  void uploadFloatMatrix(String name, Float32List values, int rows, int cols) {
+    _checkOpen();
+    if (rows <= 0 ||
+        cols <= 0 ||
+        cols % 4 != 0 ||
+        values.length != rows * cols) {
+      throw ArgumentError(
+        'GPU float matrix $name: bad shape ${rows}x$cols for ${values.length} values',
+      );
+    }
+    final buffer = _Buffer(values.length);
+    _owned.add(buffer.handle);
+    buffer.view.setAll(0, values);
+    final previous = _f32Matrices[name];
+    if (previous != null) {
+      _owned.remove(previous.buffer.handle);
+      _release(previous.buffer.handle);
+    }
+    _f32Matrices[name] = _F32Matrix(buffer, rows, cols);
+  }
+
+  /// ys[t * rows + r] = (W xs[t])[r] for t < n, W the float32 matrix
+  /// [uploadFloatMatrix] registered as [name] and xs `[n, cols]`.
+  void applyF32(String name, Float32List xs, Float32List ys, int n) {
+    _checkOpen();
+    final w =
+        _f32Matrices[name] ??
+        (throw ArgumentError('no GPU float matrix named $name'));
+    if (n < 1 || xs.length < n * w.cols || ys.length < n * w.rows) {
+      throw ArgumentError('GPU float product: bad shapes for n=$n');
+    }
+    final x = _input(xs, n * w.cols);
+    final y = _reserve(1, n * w.rows);
+    _begin();
+    _matmulF32(w.buffer.handle, 0, x.handle, 0, y.handle, 0, w.rows, w.cols, n);
+    if (_commit(1) != 1) throw StateError('GPU command buffer failed');
+    ys.setRange(0, n * w.rows, y.view);
   }
 
   /// Copies [matrix] (Q4 or Q8) into a GPU buffer of its own, under [name].
@@ -2220,14 +2277,20 @@ final class GpuLinear {
 
   /// Runs every vision layer in [layers] with the residual stream, RoPE table
   /// and raster-to-token table kept resident on the GPU, encoding all layers
-  /// in one command buffer.
+  /// (and, when [pixelValues], [patchifier] and [embeddingNorm] are given,
+  /// patch projection and embedding norm too) in one command buffer.
   ///
-  /// Returns a borrowed view of the final residual (`[height * width, h]`),
-  /// valid until the next GPU call or disposal, or null if a required weight
-  /// is missing, a resident session is already active, Vulkan workgroup limits
-  /// are exceeded, or scratch storage is unavailable.
+  /// Supply either pre-embedded [xs] (`[n, hiddenSize]`) or raw [pixelValues]
+  /// with [patchifier] and [embeddingNorm]. Returns a borrowed view of the
+  /// final residual (`[height * width, h]`), valid until the next GPU call or
+  /// disposal, or null if a required weight is missing, a resident session is
+  /// already active, Vulkan workgroup limits are exceeded, or scratch storage
+  /// is unavailable.
   Float32List? tryVisionLayers({
-    required Float32List xs,
+    Float32List? xs,
+    Float32List? pixelValues,
+    String? patchifier,
+    String? embeddingNorm,
     required Float32List? rope,
     required Int32List? rasterToToken,
     required int height,
@@ -2239,6 +2302,9 @@ final class GpuLinear {
   }) {
     final prepared = _prepareVisionLayers(
       xs: xs,
+      pixelValues: pixelValues,
+      patchifier: patchifier,
+      embeddingNorm: embeddingNorm,
       rope: rope,
       rasterToToken: rasterToToken,
       height: height,
@@ -2250,6 +2316,7 @@ final class GpuLinear {
     );
     if (prepared == null) return null;
     _begin();
+    if (prepared.patchifier != null) _encodeVisionEmbed(prepared);
     for (final layer in prepared.layers) {
       _encodeVisionLayer(prepared, layer);
     }
@@ -2261,15 +2328,20 @@ final class GpuLinear {
     );
   }
 
-  /// Starts a GPU-resident vision pass so each layer runs in one command
-  /// buffer without copying the residual stream back to the CPU between
-  /// layers. The caller must call [GpuVisionRunner.close] in a `finally`
-  /// block, and must not call other [GpuLinear] methods until it closes.
+  /// Starts a GPU-resident vision pass so each layer (and optionally the
+  /// initial patchifier + embedding norm via [GpuVisionRunner.runEmbed]) runs
+  /// in one command buffer without copying the residual stream back to the CPU
+  /// between stages. The caller must call [GpuVisionRunner.close] in a
+  /// `finally` block, and must not call other [GpuLinear] methods until it
+  /// closes.
   ///
   /// Returns null when weights are missing, another resident session is
   /// active, Vulkan limits are exceeded, or scratch storage is unavailable.
   GpuVisionRunner? startVisionLayers({
-    required Float32List xs,
+    Float32List? xs,
+    Float32List? pixelValues,
+    String? patchifier,
+    String? embeddingNorm,
     required Float32List? rope,
     required Int32List? rasterToToken,
     required int height,
@@ -2281,6 +2353,9 @@ final class GpuLinear {
   }) {
     final prepared = _prepareVisionLayers(
       xs: xs,
+      pixelValues: pixelValues,
+      patchifier: patchifier,
+      embeddingNorm: embeddingNorm,
       rope: rope,
       rasterToToken: rasterToToken,
       height: height,
@@ -2296,7 +2371,10 @@ final class GpuLinear {
   }
 
   _PreparedVisionLayers? _prepareVisionLayers({
-    required Float32List xs,
+    required Float32List? xs,
+    required Float32List? pixelValues,
+    required String? patchifier,
+    required String? embeddingNorm,
     required Float32List? rope,
     required Int32List? rasterToToken,
     required int height,
@@ -2309,12 +2387,26 @@ final class GpuLinear {
     _checkOpen();
     if (_visionActive || layers.isEmpty) return null;
     final n = height * width;
+    final embedOnGpu = pixelValues != null;
     if (height < 1 ||
         width < 1 ||
         hiddenSize < 32 ||
         intermediateSize < 1 ||
-        xs.length < n * hiddenSize) {
+        (!embedOnGpu && (xs == null || xs.length < n * hiddenSize)) ||
+        (embedOnGpu && (patchifier == null || embeddingNorm == null))) {
       throw ArgumentError('GPU vision layers: bad dimensions');
+    }
+    _F32Matrix? mPatch;
+    _Buffer? wEmbedNorm;
+    if (embedOnGpu) {
+      mPatch = _f32Matrices[patchifier!];
+      wEmbedNorm = _vectors[embeddingNorm!];
+      if (mPatch == null || wEmbedNorm == null) return null;
+      if (mPatch.rows != hiddenSize ||
+          wEmbedNorm.length != hiddenSize ||
+          pixelValues.length < n * mPatch.cols) {
+        throw ArgumentError('GPU vision layers: incompatible patchifier shape');
+      }
     }
     if (!(Platform.isMacOS || Platform.isIOS) &&
         (n > 65535 || (n * intermediateSize + 255) ~/ 256 > 65535)) {
@@ -2459,17 +2551,23 @@ final class GpuLinear {
     final _Buffer visionX, normBuf, slot1, slot2;
     _Buffer? vBuf, ropeBuf, tokBuf;
     try {
-      // Copy xs into slot 5 before resizing other scratch slots.
+      // Copy input before resizing other scratch slots.
       visionX = _reserve(5, n * hiddenSize, readback: true);
-      visionX.view.setRange(0, n * hiddenSize, xs);
+      if (!embedOnGpu) {
+        visionX.view.setRange(0, n * hiddenSize, xs!);
+      }
       normBuf = _reserve(0, n * hiddenSize);
-      slot1 = _reserve(
-        1,
+      final slot1Need = math.max(
         math.max(
           hasConv ? n * 3 * hiddenSize : n * hiddenSize,
           n * intermediateSize,
         ),
+        mPatch == null ? 0 : n * mPatch.cols,
       );
+      slot1 = _reserve(1, slot1Need);
+      if (embedOnGpu) {
+        slot1.view.setRange(0, n * mPatch!.cols, pixelValues);
+      }
       slot2 = _reserve(2, math.max(n * hiddenSize, n * intermediateSize));
       if (hasAttn) {
         vBuf = _reserve(3, n * maxKvDim);
@@ -2500,6 +2598,8 @@ final class GpuLinear {
       hiddenSize: hiddenSize,
       intermediateSize: intermediateSize,
       eps: eps,
+      patchifier: mPatch,
+      embedNorm: wEmbedNorm,
       visionX: visionX,
       normBuf: normBuf,
       slot1: slot1,
@@ -2508,6 +2608,33 @@ final class GpuLinear {
       ropeBuf: ropeBuf,
       tokBuf: tokBuf,
       layers: resolved,
+    );
+  }
+
+  void _encodeVisionEmbed(_PreparedVisionLayers p) {
+    final m = p.patchifier!;
+    _matmulF32(
+      m.buffer.handle,
+      0,
+      p.slot1.handle,
+      0,
+      p.normBuf.handle,
+      0,
+      p.hiddenSize,
+      m.cols,
+      p.n,
+    );
+    _rmsNorm(
+      p.normBuf.handle,
+      0,
+      p.embedNorm!.handle,
+      0,
+      p.visionX.handle,
+      0,
+      p.n,
+      p.hiddenSize,
+      p.eps,
+      0,
     );
   }
 
@@ -2620,9 +2747,16 @@ final class GpuLinear {
     _owned.clear();
     _shared.clear();
     _matrices.clear();
+    _f32Matrices.clear();
     _vectors.clear();
     _scratch.fillRange(0, _scratch.length, null);
   }
+}
+
+final class _F32Matrix {
+  const _F32Matrix(this.buffer, this.rows, this.cols);
+  final _Buffer buffer;
+  final int rows, cols;
 }
 
 /// Weight names and parameters for one LFM3-VL vision layer on [GpuLinear].
@@ -2730,6 +2864,8 @@ final class _PreparedVisionLayers {
     required this.hiddenSize,
     required this.intermediateSize,
     required this.eps,
+    required this.patchifier,
+    required this.embedNorm,
     required this.visionX,
     required this.normBuf,
     required this.slot1,
@@ -2742,6 +2878,8 @@ final class _PreparedVisionLayers {
 
   final int height, width, n, hiddenSize, intermediateSize;
   final double eps;
+  final _F32Matrix? patchifier;
+  final _Buffer? embedNorm;
   final _Buffer visionX, normBuf, slot1, slot2;
   final _Buffer? vBuf, ropeBuf, tokBuf;
   final List<_ResolvedVisionLayer> layers;
@@ -2759,6 +2897,18 @@ final class GpuVisionRunner {
   void _checkOpen() {
     if (_closed) throw StateError('the GPU vision runner is closed');
     _gpu._checkOpen();
+  }
+
+  /// Runs the fused patchifier + embedding norm in one command buffer,
+  /// populating the resident residual before layer 0.
+  void runEmbed() {
+    _checkOpen();
+    if (_prepared.patchifier == null) {
+      throw StateError('vision runner was not prepared with a GPU patchifier');
+    }
+    _begin();
+    _gpu._encodeVisionEmbed(_prepared);
+    if (_commit(1) != 1) throw StateError('GPU command buffer failed');
   }
 
   /// Runs layer [index] in one command buffer, updating the resident residual.

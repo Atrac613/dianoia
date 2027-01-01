@@ -1,0 +1,45 @@
+#version 460
+#include "common.glsl"
+
+// Y = X W^T for n tokens, float32 weights (cols a multiple of 4): a subgroup
+// computes GEMM_ROWS rows for up to GEMM_TOKENS tokens.
+layout(local_size_x = 128) in;
+layout(push_constant) uniform Params {
+  Vec4s w;
+  Vec4s x;
+  Floats y;
+  uint rows;
+  uint cols;
+  uint n;
+} p;
+
+void main() {
+  const uint row0 = (gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID) * GEMM_ROWS;
+  if (row0 >= p.rows) return;
+  const uint rn = min(GEMM_ROWS, p.rows - row0);
+  const uint t0 = gl_WorkGroupID.y * GEMM_TOKENS;
+  const uint tn = min(GEMM_TOKENS, p.n - t0);
+  const uint cols4 = p.cols / 4;
+  precise float acc[GEMM_ROWS][GEMM_TOKENS];
+  for (uint r = 0; r < GEMM_ROWS; r++) {
+    for (uint t = 0; t < GEMM_TOKENS; t++) acc[r][t] = 0.0;
+  }
+  for (uint c = gl_SubgroupInvocationID; c < cols4; c += gl_SubgroupSize) {
+    vec4 wv[GEMM_ROWS];
+    for (uint r = 0; r < rn; r++) {
+      wv[r] = p.w.v[(row0 + r) * cols4 + c];
+    }
+    for (uint t = 0; t < tn; t++) {
+      const vec4 xv = p.x.v[(t0 + t) * cols4 + c];
+      for (uint r = 0; r < rn; r++) {
+        acc[r][t] += dot(wv[r], xv);
+      }
+    }
+  }
+  for (uint r = 0; r < rn; r++) {
+    for (uint t = 0; t < tn; t++) {
+      const float v = subgroupAdd(acc[r][t]);
+      if (subgroupElect()) p.y.v[(t0 + t) * p.rows + row0 + r] = v;
+    }
+  }
+}

@@ -116,6 +116,9 @@ static const uint32_t kGemvQ4[] =
 static const uint32_t kGemmQ4[] =
 #include "gemm_q4.inc"
     ;
+static const uint32_t kGemmF32[] =
+#include "gemm_f32.inc"
+    ;
 static const uint32_t kRmsNorm[] =
 #include "rms_norm.inc"
     ;
@@ -219,7 +222,7 @@ static uint32_t gQueueFamily, gMemoryType, gReadbackType, gSubgroupSize;
 static VkPhysicalDeviceProperties gProperties;
 static VkDeviceSize gMaxBuffer, gHeapSize;
 static VkPipelineLayout gLayout;
-static VkPipeline gGemvQ8, gGemmQ8, gGemvQ4, gGemmQ4, gRmsNorm, gHeadNormRope, gConv,
+static VkPipeline gGemvQ8, gGemmQ8, gGemvQ4, gGemmQ4, gGemmF32, gRmsNorm, gHeadNormRope, gConv,
     gVisionConv, gAttention, gAttentionSplit, gAttentionMerge, gSwiglu, gCopy, gAdd, gSteer, gQuantize,
     gGemmQ8I8, gGemmQ4I8, gAttentionF16, gAttentionSplitF16, gF32ToF16, gAttentionLong,
     gAttentionLongF16;
@@ -479,6 +482,7 @@ LAB_EXPORT int64_t lab_gpu_init(void) {
   PIPELINE(gGemmQ8, kGemmQ8);
   PIPELINE(gGemvQ4, kGemvQ4);
   PIPELINE(gGemmQ4, kGemmQ4);
+  PIPELINE(gGemmF32, kGemmF32);
   PIPELINE(gRmsNorm, kRmsNorm);
   PIPELINE(gHeadNormRope, kHeadNormRope);
   PIPELINE(gConv, kConv);
@@ -930,6 +934,23 @@ LAB_EXPORT void lab_gpu_enc_matmul_q4(int64_t w, int64_t qsOffset, int64_t scale
                                       int64_t x, int64_t xOffset, int64_t y, int64_t yOffset,
                                       int64_t rows, int64_t cols, int64_t n) {
   matmul(kKindGemvQ4, gGemvQ4, gGemmQ4, gGemmQ4I8, w, qsOffset, scalesOffset, x, xOffset, y, yOffset, rows, cols, n);
+}
+
+typedef struct {
+  uint64_t w, x, y;
+  uint32_t rows, cols, n, pad;
+} MatmulF32Params;
+
+// Y = X W^T for n tokens with float32 weights (cols a multiple of 4).
+LAB_EXPORT void lab_gpu_enc_matmul_f32(int64_t w, int64_t wOffset, int64_t x, int64_t xOffset,
+                                       int64_t y, int64_t yOffset, int64_t rows, int64_t cols,
+                                       int64_t n) {
+  const int64_t subgroups = kGemvGroup / gSubgroupSize;
+  const MatmulF32Params p = {at(w, wOffset), at(x, xOffset), at(y, yOffset),
+                             (uint32_t)rows, (uint32_t)cols, (uint32_t)n, 0};
+  dispatch(kKindGemmQ8, gGemmF32, &p, sizeof p, groups(rows, subgroups * kGemmRows),
+           groups(n, kGemmTokens));
+  wrote(y);
 }
 
 typedef struct {

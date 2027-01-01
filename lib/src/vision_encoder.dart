@@ -159,8 +159,23 @@ final class Lfm3VisionEncoder {
         if (wrapped && _mapping!.entries.containsKey(e.key)) continue;
         gpu.upload(e.key, e.value);
       }
+      final c = config.vision;
+      final patchDim =
+          c.inChannels * c.temporalPatchSize * c.patchSize * c.patchSize;
+      if (patchDim % 4 == 0) {
+        final patchW = _weights['${_v}patchifier.weight'];
+        if (patchW != null) {
+          gpu.uploadFloatMatrix(
+            '${_v}patchifier.weight',
+            patchW,
+            c.hiddenSize,
+            patchDim,
+          );
+        }
+      }
       for (final e in _weights.entries) {
-        if (e.key.endsWith('operator_norm.weight') ||
+        if (e.key == '${_v}embedding_norm.weight' ||
+            e.key.endsWith('operator_norm.weight') ||
             e.key.endsWith('spatial_conv.weight') ||
             e.key.endsWith('q_layernorm.weight') ||
             e.key.endsWith('k_layernorm.weight') ||
@@ -227,25 +242,23 @@ final class Lfm3VisionEncoder {
         ),
   ];
 
-  ({
-    Float32List x,
-    List<(int, int)> positions,
-    Int32List rasterToToken,
-    int gh,
-    int gw,
-  })
-  _embed(VisionImageInput image) {
+  ({List<(int, int)> positions, Int32List rasterToToken, int gh, int gw})
+  _prepareGeometry(VisionImageInput image) {
     final c = config.vision;
     if (c.inChannels != 3 ||
         image.patchSize != c.patchSize ||
         image.temporalPatchSize != c.temporalPatchSize ||
         image.mergeSize != c.spatialMergeSize ||
-        image.pixelValues.length != image.patchCount * image.patchDim ||
-        image.pixelValues.any((v) => !v.isFinite)) {
+        image.pixelValues.length != image.patchCount * image.patchDim) {
       throw ArgumentError('image preprocessing does not match vision config');
     }
+    final pixels = image.pixelValues;
+    for (var i = 0; i < pixels.length; i++) {
+      if (!pixels[i].isFinite) {
+        throw ArgumentError('image preprocessing does not match vision config');
+      }
+    }
     final n = image.patchCount;
-    final h = c.hiddenSize;
     final (_, gh, gw) = image.gridThw;
     final positions = <(int, int)>[
       for (var by = 0; by < gh; by += c.spatialMergeSize)
@@ -257,15 +270,21 @@ final class Lfm3VisionEncoder {
     for (var i = 0; i < n; i++) {
       rasterToToken[positions[i].$1 * gw + positions[i].$2] = i;
     }
-    var x = _linear('${_v}patchifier', image.pixelValues, h, image.patchDim, n);
-    x = _norm(x, '${_v}embedding_norm.weight', h, c.normEps);
-    return (
-      x: x,
-      positions: positions,
-      rasterToToken: rasterToToken,
-      gh: gh,
-      gw: gw,
+    return (positions: positions, rasterToToken: rasterToToken, gh: gh, gw: gw);
+  }
+
+  Float32List _embedCpu(VisionImageInput image) {
+    final c = config.vision;
+    final h = c.hiddenSize;
+    final n = image.patchCount;
+    final x = _linear(
+      '${_v}patchifier',
+      image.pixelValues,
+      h,
+      image.patchDim,
+      n,
     );
+    return _norm(x, '${_v}embedding_norm.weight', h, c.normEps);
   }
 
   /// Returns [image.imageTokens, config.text.hiddenSize] projected rows,
@@ -278,19 +297,20 @@ final class Lfm3VisionEncoder {
     final c = config.vision;
     final h = c.hiddenSize;
     final n = image.patchCount;
-    final embedded = _embed(image);
-    var x = embedded.x;
-    final positions = embedded.positions;
-    final rasterToToken = embedded.rasterToToken;
-    final gh = embedded.gh, gw = embedded.gw;
-    capture?.call('embedding', Float32List.fromList(x));
+    final geom = _prepareGeometry(image);
+    final positions = geom.positions;
+    final rasterToToken = geom.rasterToToken;
+    final gh = geom.gh, gw = geom.gw;
     final hasAttn = c.layerTypes.contains(VisionLayerType.attention);
     late final rope = _ropeTable(positions, math.max(gh, gw));
 
     final gpu = _gpu;
     if (capture == null && gpu != null) {
-      final out = gpu.tryVisionLayers(
-        xs: x,
+      // Fuse patchifier + embedding_norm + all layers into 1 command buffer.
+      final fused = gpu.tryVisionLayers(
+        pixelValues: image.pixelValues,
+        patchifier: '${_v}patchifier.weight',
+        embeddingNorm: '${_v}embedding_norm.weight',
         rope: hasAttn ? rope : null,
         rasterToToken: rasterToToken,
         height: gh,
@@ -300,13 +320,19 @@ final class Lfm3VisionEncoder {
         eps: c.normEps,
         layers: _layerSpecs,
       );
-      if (out != null) {
-        return _projectNormalized(_projectorNorm(out, n, h), image.imageTokens);
+      if (fused != null) {
+        return _projectNormalized(
+          _projectorNorm(fused, n, h),
+          image.imageTokens,
+        );
       }
     }
 
-    final runner = gpu?.startVisionLayers(
-      xs: x,
+    // Try GPU-resident runner starting from GPU patchifier + embedding_norm.
+    var runner = gpu?.startVisionLayers(
+      pixelValues: image.pixelValues,
+      patchifier: '${_v}patchifier.weight',
+      embeddingNorm: '${_v}embedding_norm.weight',
       rope: hasAttn ? rope : null,
       rasterToToken: rasterToToken,
       height: gh,
@@ -316,18 +342,56 @@ final class Lfm3VisionEncoder {
       eps: c.normEps,
       layers: _layerSpecs,
     );
+    Float32List? x;
     late final Float32List normalized;
     try {
+      if (runner != null) {
+        runner.runEmbed();
+        if (capture != null) capture('embedding', runner.snapshot());
+      } else {
+        x = _embedCpu(image);
+        if (capture != null) capture('embedding', Float32List.fromList(x));
+        if (capture == null && gpu != null) {
+          final out = gpu.tryVisionLayers(
+            xs: x,
+            rope: hasAttn ? rope : null,
+            rasterToToken: rasterToToken,
+            height: gh,
+            width: gw,
+            hiddenSize: h,
+            intermediateSize: c.intermediateSize,
+            eps: c.normEps,
+            layers: _layerSpecs,
+          );
+          if (out != null) {
+            return _projectNormalized(
+              _projectorNorm(out, n, h),
+              image.imageTokens,
+            );
+          }
+        }
+        runner = gpu?.startVisionLayers(
+          xs: x,
+          rope: hasAttn ? rope : null,
+          rasterToToken: rasterToToken,
+          height: gh,
+          width: gw,
+          hiddenSize: h,
+          intermediateSize: c.intermediateSize,
+          eps: c.normEps,
+          layers: _layerSpecs,
+        );
+      }
       for (var i = 0; i < c.numLayers; i++) {
         if (runner != null) {
           runner.runLayer(i);
           if (capture != null) capture('layer.$i', runner.snapshot());
         } else {
-          _runLayer(x, i, positions, rasterToToken, gh, gw, () => rope);
+          _runLayer(x!, i, positions, rasterToToken, gh, gw, () => rope);
           if (capture != null) capture('layer.$i', Float32List.fromList(x));
         }
       }
-      normalized = _projectorNorm(runner != null ? runner.view() : x, n, h);
+      normalized = _projectorNorm(runner != null ? runner.view() : x!, n, h);
     } finally {
       runner?.close();
     }
@@ -352,20 +416,17 @@ final class Lfm3VisionEncoder {
     final h = c.hiddenSize;
     final n = image.patchCount;
     final total = c.numLayers + 2;
-    final embedded = _embed(image);
-    final x = embedded.x;
-    final positions = embedded.positions;
-    final rasterToToken = embedded.rasterToToken;
-    final gh = embedded.gh, gw = embedded.gw;
-    capture?.call('embedding', Float32List.fromList(x));
-    onProgress?.call(1, total);
-    await Future<void>.delayed(Duration.zero);
-    checkCancelled?.call();
-
+    final geom = _prepareGeometry(image);
+    final positions = geom.positions;
+    final rasterToToken = geom.rasterToToken;
+    final gh = geom.gh, gw = geom.gw;
     final hasAttn = c.layerTypes.contains(VisionLayerType.attention);
     late final rope = _ropeTable(positions, math.max(gh, gw));
-    final runner = _gpu?.startVisionLayers(
-      xs: x,
+
+    var runner = _gpu?.startVisionLayers(
+      pixelValues: image.pixelValues,
+      patchifier: '${_v}patchifier.weight',
+      embeddingNorm: '${_v}embedding_norm.weight',
       rope: hasAttn ? rope : null,
       rasterToToken: rasterToToken,
       height: gh,
@@ -375,21 +436,44 @@ final class Lfm3VisionEncoder {
       eps: c.normEps,
       layers: _layerSpecs,
     );
+    Float32List? x;
     late final Float32List normalized;
     try {
+      if (runner != null) {
+        runner.runEmbed();
+        if (capture != null) capture('embedding', runner.snapshot());
+      } else {
+        x = _embedCpu(image);
+        if (capture != null) capture('embedding', Float32List.fromList(x));
+      }
+      onProgress?.call(1, total);
+      await Future<void>.delayed(Duration.zero);
+      checkCancelled?.call();
+
+      runner ??= _gpu?.startVisionLayers(
+        xs: x!,
+        rope: hasAttn ? rope : null,
+        rasterToToken: rasterToToken,
+        height: gh,
+        width: gw,
+        hiddenSize: h,
+        intermediateSize: c.intermediateSize,
+        eps: c.normEps,
+        layers: _layerSpecs,
+      );
       for (var i = 0; i < c.numLayers; i++) {
         if (runner != null) {
           runner.runLayer(i);
           if (capture != null) capture('layer.$i', runner.snapshot());
         } else {
-          _runLayer(x, i, positions, rasterToToken, gh, gw, () => rope);
+          _runLayer(x!, i, positions, rasterToToken, gh, gw, () => rope);
           if (capture != null) capture('layer.$i', Float32List.fromList(x));
         }
         onProgress?.call(i + 2, total);
         await Future<void>.delayed(Duration.zero);
         checkCancelled?.call();
       }
-      normalized = _projectorNorm(runner != null ? runner.view() : x, n, h);
+      normalized = _projectorNorm(runner != null ? runner.view() : x!, n, h);
     } finally {
       runner?.close();
     }

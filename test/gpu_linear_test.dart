@@ -1410,6 +1410,45 @@ void main() {
         },
       );
 
+      test('float32 GEMM matches CPU across scalar and tiled shapes', () {
+        final live = GpuForward.liveBuffers;
+        final local = GpuLinear.start()!;
+        addTearDown(local.dispose);
+        addTearDown(() => GpuForward.setMatrixChunks(true));
+        for (final (rows, cols, n) in [
+          (32, 24, 1),
+          (64, 24, 13),
+          (70, 64, 9),
+          (128, 96, 40),
+          (130, 128, 70),
+        ]) {
+          final w = values(rows * cols);
+          final xs = values(n * cols);
+          final cpu = Float32List(n * rows);
+          gemm(w, xs, cpu, rows, cols, n);
+          local.uploadFloatMatrix('f32', w, rows, cols);
+
+          for (final tiled in [false, true]) {
+            GpuForward.setMatrixChunks(tiled);
+            final onGpu = Float32List(n * rows);
+            local.applyF32('f32', xs, onGpu, n);
+            for (var i = 0; i < cpu.length; i++) {
+              expect(
+                onGpu[i],
+                closeTo(cpu[i], 1e-4 + 1e-5 * cpu[i].abs()),
+                reason: 'f32 ${rows}x$cols n=$n tiled=$tiled index $i',
+              );
+            }
+          }
+        }
+        expect(
+          () => local.uploadFloatMatrix('bad', Float32List(6), 2, 3),
+          throwsArgumentError,
+        );
+        local.dispose();
+        expect(GpuForward.liveBuffers, live);
+      });
+
       test('frees its buffers once and then refuses work', () {
         final live = GpuForward.liveBuffers;
         final other = GpuLinear.start()!;
