@@ -1,3 +1,13 @@
+## 0.7.5
+
+- Fix a non-uniform `threadgroup_barrier` in Metal's float32 tiled GEMM
+  (`gemm_f32_tiles` in `src/metal/lab_metal.m`) where edge tiles could
+  diverge across SIMD groups within a threadgroup.
+- Check `Lfm3VisionEncoder` closed state before validating pixels or
+  allocating geometry in `encode` and `encodeAsync`.
+- Include `hiddenSize` alongside `intermediateSize` in Vulkan's workgroup
+  limit check for GPU-resident vision layers (`GpuLinear`).
+
 ## 0.7.4
 
 - Metal causal prefill attention on Apple7+ GPUs now shares the SIMD-group
