@@ -1981,6 +1981,67 @@ final class GpuLinear {
     return Float32List.sublistView(qBuf.view, 0, n * mo.rows);
   }
 
+  /// Runs a vision feed-forward block (`ffn_norm`, `w1`, `w3`, SwiGLU, `w2`)
+  /// in one command buffer.
+  ///
+  /// Returns a borrowed output view, valid until the next GPU product or
+  /// disposal, or null if a required weight is missing, the dispatch exceeds
+  /// Vulkan's guaranteed workgroup count, or scratch storage is unavailable.
+  /// Never retain the view across an await or yield.
+  Float32List? tryVisionFfn({
+    required String norm,
+    required String w1,
+    required String w3,
+    required String w2,
+    required Float32List xs,
+    required int n,
+    required double eps,
+  }) {
+    _checkOpen();
+    if (n < 1) {
+      throw ArgumentError('GPU vision FFN: bad token count n=$n');
+    }
+    final wn = _vectors[norm];
+    final m1 = _matrices[w1], m3 = _matrices[w3], m2 = _matrices[w2];
+    if (wn == null || m1 == null || m3 == null || m2 == null) return null;
+    final h = m1.cols, inter = m1.rows;
+    if (wn.length != h ||
+        m3.cols != h ||
+        m3.rows != inter ||
+        m2.cols != inter ||
+        xs.length < n * h) {
+      throw ArgumentError('GPU vision FFN: incompatible tensor shapes');
+    }
+    // Vulkan guarantees at least 65,535 workgroups per dimension; swiglu uses
+    // 256 invocations per group.
+    if (!(Platform.isMacOS || Platform.isIOS) &&
+        (n > 65535 || (n * inter + 255) ~/ 256 > 65535)) {
+      return null;
+    }
+    final _Buffer xBuf, normBuf, gateBuf, upBuf;
+    try {
+      // Copy xs before growing any output slot in case xs is a borrowed view.
+      xBuf = _reserve(0, n * h);
+      xBuf.view.setRange(0, n * h, xs);
+      normBuf = _reserve(1, math.max(n * h, n * m2.rows));
+      gateBuf = _reserve(2, n * inter);
+      upBuf = _reserve(3, n * inter);
+    } on StateError {
+      _drop(2);
+      _drop(3);
+      return null;
+    }
+    _begin();
+    _rmsNorm(xBuf.handle, 0, wn.handle, 0, normBuf.handle, 0, n, h, eps, 0);
+    m1.encode(normBuf.handle, gateBuf.handle, 0, n);
+    m3.encode(normBuf.handle, upBuf.handle, 0, n);
+    _swiglu(gateBuf.handle, upBuf.handle, n * inter);
+    // normBuf is no longer read after w1/w3; reuse it for w2 output.
+    m2.encode(gateBuf.handle, normBuf.handle, 0, n);
+    if (_commit(1) != 1) throw StateError('GPU command buffer failed');
+    return Float32List.sublistView(normBuf.view, 0, n * m2.rows);
+  }
+
   _Buffer _input(Float32List xs, int count) {
     final x = _reserve(0, count);
     // xs may be a previous output. Copy it before resizing any output.

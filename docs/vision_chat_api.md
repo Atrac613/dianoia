@@ -11,15 +11,16 @@ weights to Q8 or reuses cached Q8 weights on the first image. It runs their
 products on the same backend as the language model. On the GPU, each attention
 block runs its query, key and value projections, Q/K head RMSNorm and axial
 RoPE, bidirectional full attention (tiling past threadgroup or shared memory
-limits) and output projection in one command buffer. Feed-forward layers submit
-their gate and up projections together, sharing one input upload; the CPU
-consumes the separate GPU output buffers before the next product reuses them.
-If a block or group lacks a GPU weight or scratch space, the encoder falls back
-to grouped or individual projections with CPU attention. Convolution inputs and
-residual updates read GPU projection outputs directly. Projections that must
-survive another product keep their own copies. Native CPU kernels run float32
+limits) and output projection in one command buffer. Each feed-forward block
+runs its RMSNorm, gate and up projections, SwiGLU gate and down projection in
+one command buffer. If a block or group lacks a GPU weight, exceeds a Vulkan
+dispatch limit or lacks scratch space, the encoder falls back to grouped or
+individual projections with CPU operations. Convolution inputs and residual
+updates read GPU projection outputs directly. Projections that must survive
+another product keep their own copies. Native CPU kernels run float32
 residual addition, patch projection, RMS normalization, spatial convolution and
-the feed-forward SiLU gate on both backends. On Apple platforms, SiLU uses
+the feed-forward SiLU gate on the CPU backend (and fallback). On Apple
+platforms, CPU SiLU uses
 Accelerate's double-precision vector exponential in tiles of up to 256 values.
 Tiles with extreme inputs, subnormal float32 results or values near float32
 rounding boundaries use scalar exponentials. Both paths round SiLU to float32

@@ -158,7 +158,8 @@ final class Lfm3VisionEncoder {
       }
       for (final e in _weights.entries) {
         if (e.key.endsWith('q_layernorm.weight') ||
-            e.key.endsWith('k_layernorm.weight')) {
+            e.key.endsWith('k_layernorm.weight') ||
+            e.key.endsWith('ffn_norm.weight')) {
           gpu.uploadVector(e.key, e.value);
         }
       }
@@ -262,24 +263,37 @@ final class Lfm3VisionEncoder {
           : _attention(normed, '${prefix}self_attn.', rope);
       _add(x, mixed);
       final f = '${prefix}feed_forward.';
-      final a = _norm(x, '${prefix}ffn_norm.weight', h, c.normEps);
-      // Consume both GPU views before the next projection reuses them.
-      final pair = _gpu?.tryApplyGroup(
-        ['${f}w1.weight', '${f}w3.weight'],
-        a,
-        n,
+      final ffn = _gpu?.tryVisionFfn(
+        norm: '${prefix}ffn_norm.weight',
+        w1: '${f}w1.weight',
+        w3: '${f}w3.weight',
+        w2: '${f}w2.weight',
+        xs: x,
+        n: n,
+        eps: c.normEps,
       );
-      final gate = pair?[0] ?? _linear('${f}w1', a, c.intermediateSize, h, n);
-      final up = pair?[1] ?? _linear('${f}w3', a, c.intermediateSize, h, n);
-      if (NativeKernels.isLoaded && NativeKernels.instance.visionOps) {
-        nativeVisionSilu(gate, up);
+      if (ffn != null) {
+        _add(x, ffn);
       } else {
-        for (var j = 0; j < gate.length; j++) {
-          gate[j] = gate[j] / (1 + math.exp(-gate[j]));
-          gate[j] *= up[j];
+        final a = _norm(x, '${prefix}ffn_norm.weight', h, c.normEps);
+        // Consume both GPU views before the next projection reuses them.
+        final pair = _gpu?.tryApplyGroup(
+          ['${f}w1.weight', '${f}w3.weight'],
+          a,
+          n,
+        );
+        final gate = pair?[0] ?? _linear('${f}w1', a, c.intermediateSize, h, n);
+        final up = pair?[1] ?? _linear('${f}w3', a, c.intermediateSize, h, n);
+        if (NativeKernels.isLoaded && NativeKernels.instance.visionOps) {
+          nativeVisionSilu(gate, up);
+        } else {
+          for (var j = 0; j < gate.length; j++) {
+            gate[j] = gate[j] / (1 + math.exp(-gate[j]));
+            gate[j] *= up[j];
+          }
         }
+        _add(x, _linearView('${f}w2', gate, h, c.intermediateSize, n));
       }
-      _add(x, _linearView('${f}w2', gate, h, c.intermediateSize, n));
       yield ('layer.$i', x);
     }
     // LayerNorm precedes merging; it normalizes each vision token alone.

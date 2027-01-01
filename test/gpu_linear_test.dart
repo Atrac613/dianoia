@@ -495,6 +495,128 @@ void main() {
         },
       );
 
+      test('vision FFN runs RMSNorm, w1, w3, SwiGLU and w2 on GPU', () {
+        final live = GpuForward.liveBuffers;
+        final layer = GpuLinear.start()!;
+        addTearDown(layer.dispose);
+        for (final (format, n, h, inter) in [
+          ('q8', 1, 32, 64),
+          ('q8', 9, 64, 160),
+          ('q4', 41, 128, 320),
+          ('q8', 64, 1024, 2560),
+        ]) {
+          NativeMatrix make(int rows, int cols) {
+            final w = Float32List.fromList([
+              for (var i = 0; i < rows * cols; i++)
+                (random.nextDouble() - 0.5) * 0.2,
+            ]);
+            return format == 'q4'
+                ? NativeQ4Matrix.quantize(w, rows, cols)
+                : NativeQ8Matrix.quantize(w, rows, cols);
+          }
+
+          final m1 = make(inter, h), m3 = make(inter, h), m2 = make(h, inter);
+          addTearDown(() {
+            m1.free();
+            m3.free();
+            m2.free();
+          });
+          final norm = values(h);
+          layer
+            ..upload('w1', m1)
+            ..upload('w3', m3)
+            ..upload('w2', m2)
+            ..uploadVector('norm', norm);
+          final xs = values(n * h);
+          const eps = 1e-5;
+
+          final normed = nativeVisionRmsNorm(xs, norm, eps);
+          final gate = Float32List(n * inter), up = Float32List(n * inter);
+          m1.apply(normed, gate, n, int8Inputs: false);
+          m3.apply(normed, up, n, int8Inputs: false);
+          nativeVisionSilu(gate, up);
+          final expected = Float32List(n * h);
+          m2.apply(gate, expected, n, int8Inputs: false);
+
+          final actual = layer.tryVisionFfn(
+            norm: 'norm',
+            w1: 'w1',
+            w3: 'w3',
+            w2: 'w2',
+            xs: xs,
+            n: n,
+            eps: eps,
+          )!;
+          expect(actual.length, expected.length);
+          for (var i = 0; i < expected.length; i++) {
+            expect(
+              actual[i],
+              closeTo(expected[i], 2e-3 + 2e-3 * expected[i].abs()),
+              reason: '$format n=$n h=$h inter=$inter index $i',
+            );
+          }
+        }
+        // Missing weight returns null; borrowed input view matches owned copy.
+        final m = NativeQ8Matrix.quantize(values(32 * 32), 32, 32);
+        addTearDown(m.free);
+        final norm = values(32);
+        final xs = values(5 * 32);
+        layer
+          ..upload('m1', m)
+          ..upload('m3', m)
+          ..upload('m2', m)
+          ..uploadVector('n', norm);
+        expect(
+          layer.tryVisionFfn(
+            norm: 'missing',
+            w1: 'm1',
+            w3: 'm3',
+            w2: 'm2',
+            xs: xs,
+            n: 5,
+            eps: 1e-5,
+          ),
+          isNull,
+        );
+        expect(
+          () => layer.tryVisionFfn(
+            norm: 'n',
+            w1: 'm1',
+            w3: 'm3',
+            w2: 'm2',
+            xs: xs,
+            n: 0,
+            eps: 1e-5,
+          ),
+          throwsArgumentError,
+        );
+        final view = layer.applyView('m1', xs, 5);
+        final copy = Float32List.fromList(view);
+        final fromView = Float32List.fromList(
+          layer.tryVisionFfn(
+            norm: 'n',
+            w1: 'm1',
+            w3: 'm3',
+            w2: 'm2',
+            xs: view,
+            n: 5,
+            eps: 1e-5,
+          )!,
+        );
+        final fromCopy = layer.tryVisionFfn(
+          norm: 'n',
+          w1: 'm1',
+          w3: 'm3',
+          w2: 'm2',
+          xs: copy,
+          n: 5,
+          eps: 1e-5,
+        )!;
+        expect(fromView, orderedEquals(fromCopy));
+        layer.dispose();
+        expect(GpuForward.liveBuffers, live);
+      });
+
       test('vision encoder on GPU matches CPU quantized encoder', () {
         final live = GpuForward.liveBuffers;
         final config = Lfm3VlConfig.fromJson({
