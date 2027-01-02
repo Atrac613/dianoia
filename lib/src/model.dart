@@ -969,16 +969,22 @@ final class TextModel {
 
   /// Writes token [token]'s embedding row into [out] at [offset].
   void _embed(int token, Float32List out, int offset) {
+    final h = config.hiddenSize;
     final bf16 = _embedBf16;
     if (bf16 == null) {
       _embedQ8!.dequantizeRow(token, out, offset);
-      return;
+    } else {
+      final bits = Uint32List.sublistView(out);
+      final src = token * h;
+      for (var j = 0; j < h; j++) {
+        bits[offset + j] = bf16[src + j] << 16;
+      }
     }
-    final h = config.hiddenSize;
-    final bits = Uint32List.sublistView(out);
-    final src = token * h;
-    for (var j = 0; j < h; j++) {
-      bits[offset + j] = bf16[src + j] << 16;
+    final scale = config.embeddingScale;
+    if (scale != 1.0) {
+      for (var j = 0; j < h; j++) {
+        out[offset + j] = out[offset + j] * scale;
+      }
     }
   }
 

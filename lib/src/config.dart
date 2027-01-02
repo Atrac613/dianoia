@@ -9,11 +9,12 @@ library;
 
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' as math;
 
 enum LayerType { conv, fullAttention, slidingAttention }
 
 /// The checkpoint families the engine reads.
-enum ModelArchitecture { lfm3, qwen3, llama, qwen2 }
+enum ModelArchitecture { lfm3, qwen3, llama, qwen2, gemma3 }
 
 /// How the KV cache stores keys and values. Attention reads every cached
 /// row for each token, so deep into a conversation a token reads more of
@@ -92,6 +93,8 @@ final class TextModelConfig {
     required this.qkNorm,
     required this.attentionBias,
     required this.tieWordEmbeddings,
+    this.embeddingScale = 1.0,
+    this.useGeglu = false,
     required this.eosTokenIds,
   });
 
@@ -152,6 +155,8 @@ final class TextModelConfig {
     qkNorm: qkNorm,
     attentionBias: attentionBias,
     tieWordEmbeddings: tieWordEmbeddings,
+    embeddingScale: embeddingScale,
+    useGeglu: useGeglu,
     eosTokenIds: List.unmodifiable([...eosTokenIds, ...extra]),
   );
 
@@ -175,6 +180,8 @@ final class TextModelConfig {
         return _llama(json, field);
       case 'qwen2':
         return _qwen2(json, field);
+      case 'gemma3_text' || 'gemma3':
+        return _gemma3(json, field);
       case final type:
         throw FormatException('config.json: unsupported model_type $type');
     }
@@ -501,6 +508,127 @@ final class TextModelConfig {
     );
   }
 
+  /// Gemma 3 dense text decoder: hybrid 5:1 sliding/full attention with
+  /// separate local/global RoPE bases, QK-norm, sandwich norms, GeGLU FFN
+  /// and sqrt(hidden_size) embedding scaling.
+  static TextModelConfig _gemma3(
+    Map<String, Object?> json,
+    T Function<T>(String key) field,
+  ) {
+    final raw = json['text_config'] is Map<String, Object?>
+        ? json['text_config'] as Map<String, Object?>
+        : json;
+    T f<T>(String key) {
+      final value = raw[key];
+      if (value is! T) {
+        throw FormatException('config.json: $key is $value, expected $T');
+      }
+      return value;
+    }
+
+    for (final key in const ['hidden_activation', 'hidden_act']) {
+      final act = raw[key];
+      if (act != null && act != 'gelu_pytorch_tanh') {
+        throw FormatException('config.json: unsupported Gemma 3 $key $act');
+      }
+    }
+    final hiddenSize = f<int>('hidden_size');
+    final numHeads = f<int>('num_attention_heads');
+    final numKvHeads = raw['num_key_value_heads'] is int
+        ? raw['num_key_value_heads'] as int
+        : numHeads;
+    final headDim = raw['head_dim'] is int
+        ? raw['head_dim'] as int
+        : hiddenSize ~/ numHeads;
+    if (raw['query_pre_attn_scalar'] case final num scalar
+        when scalar.toDouble() != headDim.toDouble()) {
+      throw FormatException(
+        'config.json: Gemma 3 query_pre_attn_scalar ($scalar) != head_dim '
+        '($headDim) is not supported',
+      );
+    }
+    final numLayers = f<int>('num_hidden_layers');
+    final slidingWindow = f<int>('sliding_window');
+    final pattern = raw['sliding_window_pattern'] is int
+        ? raw['sliding_window_pattern'] as int
+        : 6;
+    if (pattern < 1) {
+      throw FormatException('config.json: invalid sliding_window_pattern');
+    }
+    final List<LayerType> layerTypes;
+    if (raw['layer_types'] case final List<Object?> explicit) {
+      if (explicit.length != numLayers) {
+        throw const FormatException('config.json: layer_types length mismatch');
+      }
+      layerTypes = [
+        for (final t in explicit)
+          switch (t) {
+            'full_attention' => LayerType.fullAttention,
+            'sliding_attention' => LayerType.slidingAttention,
+            _ => throw FormatException('config.json: unknown layer type $t'),
+          },
+      ];
+    } else {
+      layerTypes = List<LayerType>.generate(
+        numLayers,
+        (i) => (i + 1) % pattern == 0
+            ? LayerType.fullAttention
+            : LayerType.slidingAttention,
+        growable: false,
+      );
+    }
+    final scaling = raw['rope_scaling'];
+    if (scaling is Map) {
+      final scalingType = scaling['rope_type'] ?? scaling['type'];
+      if (scalingType != null &&
+          scalingType != 'default' &&
+          scalingType != 'none') {
+        throw FormatException(
+          'config.json: unsupported Gemma 3 rope_scaling $scalingType',
+        );
+      }
+    }
+    final fullTheta = raw['rope_theta'] is num
+        ? (raw['rope_theta'] as num).toDouble()
+        : 1000000.0;
+    final localTheta = raw['rope_local_base_freq'] is num
+        ? (raw['rope_local_base_freq'] as num).toDouble()
+        : 10000.0;
+    final tied = switch (raw['tie_word_embeddings']) {
+      final bool b => b,
+      null => true,
+      final other => throw FormatException(
+        'config.json: tie_word_embeddings is $other, expected bool',
+      ),
+    };
+    final eos = raw['eos_token_id'] ?? json['eos_token_id'];
+    return TextModelConfig._(
+      architecture: ModelArchitecture.gemma3,
+      hiddenSize: hiddenSize,
+      intermediateSize: f<int>('intermediate_size'),
+      numHeads: numHeads,
+      numKvHeads: numKvHeads,
+      headDim: headDim,
+      vocabSize: f<int>('vocab_size'),
+      convKernel: 0,
+      slidingWindow: slidingWindow,
+      normEps: raw['rms_norm_eps'] is num
+          ? (raw['rms_norm_eps'] as num).toDouble()
+          : 1e-6,
+      layerTypes: layerTypes,
+      fullRope: RopeSpec(fullTheta, 1),
+      slidingRope: RopeSpec(localTheta, 1),
+      sandwichNorm: true,
+      attentionOutputGate: false,
+      qkNorm: true,
+      attentionBias: false,
+      tieWordEmbeddings: tied,
+      embeddingScale: math.sqrt(hiddenSize),
+      useGeglu: true,
+      eosTokenIds: List.unmodifiable(_eosIds(eos)),
+    );
+  }
+
   final ModelArchitecture architecture;
   final int hiddenSize;
   final int intermediateSize;
@@ -529,6 +657,14 @@ final class TextModelConfig {
   /// Whether the LM head shares weights with `model.embed_tokens.weight`.
   /// When false, the LM head is stored separately under `lm_head.weight`.
   final bool tieWordEmbeddings;
+
+  /// Multiplier applied to token embeddings after lookup (1.0 for most
+  /// families, sqrt(hiddenSize) for Gemma 3).
+  final double embeddingScale;
+
+  /// Whether FFN layers use GeGLU (`gelu_pytorch_tanh(gate) * up`, Gemma 3)
+  /// instead of SwiGLU (`silu(gate) * up`).
+  final bool useGeglu;
 
   /// The tensor name holding the LM head matrix.
   String get lmHeadTensorName =>

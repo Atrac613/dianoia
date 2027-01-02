@@ -510,6 +510,12 @@ external int _longAttention();
 )
 external void _swiglu(int g, int u, int count);
 
+@Native<Void Function(Int64, Int64, Int64)>(
+  symbol: 'lab_gpu_enc_geglu',
+  isLeaf: true,
+)
+external void _geglu(int g, int u, int count);
+
 @Native<Void Function(Int64, Int64, Int64, Int64, Int64)>(
   symbol: 'lab_gpu_enc_copy',
   isLeaf: true,
@@ -1757,7 +1763,11 @@ final class GpuForward {
       norm(_x, l.ffnNorm, _a);
       matmul(l.w1, _a, _g.handle);
       matmul(l.w3, _a, _u.handle);
-      _swiglu(_g.handle, _u.handle, n * c.intermediateSize);
+      if (c.useGeglu) {
+        _geglu(_g.handle, _u.handle, n * c.intermediateSize);
+      } else {
+        _swiglu(_g.handle, _u.handle, n * c.intermediateSize);
+      }
       dispatched++;
       matmul(l.w2, _g, _m.handle);
       residual(l.postFfnNorm);

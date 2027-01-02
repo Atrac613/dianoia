@@ -1,0 +1,18 @@
+#version 460
+#include "common.glsl"
+
+// g = gelu_tanh(g) * u (PyTorch gelu(approximate='tanh'), used by Gemma 3).
+layout(local_size_x = 256) in;
+layout(push_constant) uniform Params {
+  Floats g;
+  Floats u;
+  uint count;
+} p;
+
+void main() {
+  const uint i = gl_GlobalInvocationID.x;
+  if (i >= p.count) return;
+  const float a = p.g.v[i];
+  const float arg = clamp(0.7978845608 * (a + 0.044715 * a * a * a), -20.0, 20.0);
+  p.g.v[i] = 0.5 * a * (1.0 + tanh(arg)) * p.u.v[i];
+}

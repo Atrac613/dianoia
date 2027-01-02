@@ -164,6 +164,9 @@ static const uint32_t kF32ToF16[] =
 static const uint32_t kSwiglu[] =
 #include "swiglu.inc"
     ;
+static const uint32_t kGeglu[] =
+#include "geglu.inc"
+    ;
 static const uint32_t kCopy[] =
 #include "copy.inc"
     ;
@@ -229,7 +232,7 @@ static VkPhysicalDeviceProperties gProperties;
 static VkDeviceSize gMaxBuffer, gHeapSize;
 static VkPipelineLayout gLayout;
 static VkPipeline gGemvQ8, gGemmQ8, gGemvQ4, gGemmQ4, gGemmF32, gRmsNorm, gHeadNormRope, gConv,
-    gVisionConv, gAudioConv2d, gAudioBiasSilu, gAttention, gAttentionSplit, gAttentionMerge, gSwiglu, gCopy, gAdd, gSteer, gQuantize,
+    gVisionConv, gAudioConv2d, gAudioBiasSilu, gAttention, gAttentionSplit, gAttentionMerge, gSwiglu, gGeglu, gCopy, gAdd, gSteer, gQuantize,
     gGemmQ8I8, gGemmQ4I8, gAttentionF16, gAttentionSplitF16, gF32ToF16, gAttentionLong,
     gAttentionLongF16;
 static const uint32_t kDecodeRows[] = {1, 2, 4};
@@ -509,6 +512,7 @@ LAB_EXPORT int64_t lab_gpu_init(void) {
   gAttentionLongF16 = pipeline(kAttentionLongF16, sizeof kAttentionLongF16);
   gF32ToF16 = pipeline(kF32ToF16, sizeof kF32ToF16);
   PIPELINE(gSwiglu, kSwiglu);
+  PIPELINE(gGeglu, kGeglu);
   PIPELINE(gCopy, kCopy);
   PIPELINE(gAdd, kAdd);
   PIPELINE(gSteer, kSteer);
@@ -1251,6 +1255,12 @@ typedef struct {
 LAB_EXPORT void lab_gpu_enc_swiglu(int64_t g, int64_t u, int64_t count) {
   const SwigluParams p = {at(g, 0), at(u, 0), (uint32_t)count, 0};
   dispatch(kKindSwiglu, gSwiglu, &p, sizeof p, groups(count, 256), 1);
+  wrote(g);
+}
+
+LAB_EXPORT void lab_gpu_enc_geglu(int64_t g, int64_t u, int64_t count) {
+  const SwigluParams p = {at(g, 0), at(u, 0), (uint32_t)count, 0};
+  dispatch(kKindSwiglu, gGeglu, &p, sizeof p, groups(count, 256), 1);
   wrote(g);
 }
 

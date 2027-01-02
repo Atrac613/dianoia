@@ -98,6 +98,34 @@ String qwen2TensorName(String name) {
   return 'model.layers.${layer[1]}.$rest';
 }
 
+/// The engine's name for the Gemma 3 tensor [name].
+String gemma3TensorName(String name) {
+  if (name == 'model.norm.weight') return 'model.embedding_norm.weight';
+  if (name == 'model.embed_tokens.weight' || name == 'lm_head.weight') {
+    return name;
+  }
+  final layer = RegExp(r'^model\.layers\.(\d+)\.(.+)$').firstMatch(name);
+  if (layer == null) {
+    throw FormatException('unexpected Gemma 3 tensor $name');
+  }
+  final rest = switch (layer[2]!) {
+    'input_layernorm.weight' => 'operator_norm.weight',
+    'post_attention_layernorm.weight' => 'post_operator_norm.weight',
+    'pre_feedforward_layernorm.weight' => 'ffn_norm.weight',
+    'post_feedforward_layernorm.weight' => 'post_ffn_norm.weight',
+    'mlp.gate_proj.weight' => 'feed_forward.w1.weight',
+    'mlp.up_proj.weight' => 'feed_forward.w3.weight',
+    'mlp.down_proj.weight' => 'feed_forward.w2.weight',
+    final attention
+        when RegExp(
+          r'^self_attn\.([qkvo]_proj|[qk]_norm)\.weight$',
+        ).hasMatch(attention) =>
+      attention,
+    _ => throw FormatException('unexpected Gemma 3 tensor $name'),
+  };
+  return 'model.layers.${layer[1]}.$rest';
+}
+
 /// Files copied unchanged when they exist.
 const _sideFiles = [
   'config.json',
@@ -115,6 +143,10 @@ void importHfCheckpoint(String hfDir, String outDir) {
     ModelArchitecture.qwen3 => qwen3TensorName,
     ModelArchitecture.llama => llamaTensorName,
     ModelArchitecture.qwen2 => qwen2TensorName,
+    ModelArchitecture.gemma3 => throw UnsupportedError(
+      'Gemma 3 Hugging Face safetensors import is not yet supported (use '
+      'importGguf on a Gemma 3 GGUF)',
+    ),
     ModelArchitecture.lfm3 => throw ArgumentError.value(
       hfDir,
       'hfDir',

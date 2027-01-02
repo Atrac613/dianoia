@@ -268,6 +268,32 @@ final class GgufFile {
     return out;
   }
 
+  /// Lazily decodes a float32/float64 array metadata entry [key], or null if
+  /// absent.
+  Float32List? floatArray(String key) {
+    final array = _arrays[key];
+    if (array == null) return null;
+    final view = _file.bytes(0, math.min(_file.length, MappedFile.maxView));
+    final data = ByteData.sublistView(view);
+    var at = array.offset;
+    final (width, readElem) = switch (array.elementType) {
+      6 => (4, (int o) => data.getFloat32(o, Endian.little)),
+      12 => (8, (int o) => data.getFloat64(o, Endian.little)),
+      final other => throw FormatException(
+        'GGUF metadata $key has element type $other, expected float',
+      ),
+    };
+    if (array.count < 0 || array.count * width > data.lengthInBytes - at) {
+      throw FormatException('truncated GGUF float array $key');
+    }
+    final out = Float32List(array.count);
+    for (var i = 0; i < array.count; i++) {
+      out[i] = readElem(at);
+      at += width;
+    }
+    return out;
+  }
+
   Uint8List bytes(GgufTensor t) => bytesRange(t, 0, t.bytes);
 
   /// A slice of [t]'s raw bytes, starting at [byteOffset] for [byteLength]
@@ -609,6 +635,16 @@ List<String> importGguf(
         outDir,
         weights,
       ),
+      'gemma3' => _importGemma3(
+        gguf,
+        ggufPath,
+        c,
+        hfDir,
+        syntheticConfig,
+        syntheticTokenizer,
+        outDir,
+        weights,
+      ),
       final other => throw StateError(
         '$ggufPath holds $other, which this importer does not read',
       ),
@@ -679,6 +715,7 @@ Map<String, Object?> ggufConfigJson(GgufFile gguf) {
     final extraMarkers = switch (arch) {
       'qwen3' || 'qwen2' => const ['<|im_end|>', '<|endoftext|>'],
       'llama' => const ['<|eot_id|>', '<|eom_id|>', '<|end_of_text|>'],
+      'gemma3' => const ['<end_of_turn>', '<eos>'],
       'lfm3' => const ['<|im_end|>'],
       _ => const <String>[],
     };
@@ -902,6 +939,48 @@ Map<String, Object?> ggufConfigJson(GgufFile gguf) {
         'tie_word_embeddings': tied,
         'eos_token_id': eos,
       };
+    case 'gemma3':
+      final scalingType = m['gemma3.rope.scaling.type'];
+      if (scalingType is String &&
+          scalingType != 'none' &&
+          scalingType != 'default') {
+        throw StateError('unsupported Gemma 3 GGUF rope scaling $scalingType');
+      }
+      final h = reqInt('gemma3.embedding_length');
+      final heads = reqInt('gemma3.attention.head_count');
+      final kvHeads = m['gemma3.attention.head_count_kv'] is int
+          ? m['gemma3.attention.head_count_kv'] as int
+          : heads;
+      final hd = m['gemma3.attention.key_length'] is int
+          ? m['gemma3.attention.key_length'] as int
+          : h ~/ heads;
+      final fullTheta = m['gemma3.rope.freq_base'] is num
+          ? (m['gemma3.rope.freq_base'] as num).toDouble()
+          : 1000000.0;
+      final localTheta = m['gemma3.rope.freq_base_swa'] is num
+          ? (m['gemma3.rope.freq_base_swa'] as num).toDouble()
+          : 10000.0;
+      final pattern = m['gemma3.attention.sliding_window_pattern'] is int
+          ? m['gemma3.attention.sliding_window_pattern'] as int
+          : 6;
+      return {
+        'model_type': 'gemma3_text',
+        'hidden_activation': 'gelu_pytorch_tanh',
+        'hidden_size': h,
+        'intermediate_size': reqInt('gemma3.feed_forward_length'),
+        'num_hidden_layers': reqInt('gemma3.block_count'),
+        'num_attention_heads': heads,
+        'num_key_value_heads': kvHeads,
+        'head_dim': hd,
+        'vocab_size': vocabSize,
+        'sliding_window': reqInt('gemma3.attention.sliding_window'),
+        'sliding_window_pattern': pattern,
+        'rms_norm_eps': reqNum('gemma3.attention.layer_norm_rms_epsilon'),
+        'rope_theta': fullTheta,
+        'rope_local_base_freq': localTheta,
+        'tie_word_embeddings': tied,
+        'eos_token_id': eos,
+      };
     default:
       throw StateError(
         'standalone GGUF config synthesis does not support $arch',
@@ -917,14 +996,61 @@ const _qwen2PreRegex =
     r'?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+';
 
 /// Synthesizes a Hugging Face `tokenizer.json` map from [gguf]'s embedded
-/// `tokenizer.ggml.*` metadata for byte-level BPE (`gpt2`) models.
+/// `tokenizer.ggml.*` metadata for byte-level BPE (`gpt2`) or SentencePiece
+/// (`llama`) models.
 Map<String, Object?> ggufTokenizerJson(GgufFile gguf) {
   final m = gguf.metadata;
   final model = m['tokenizer.ggml.model'];
+  if (model == 'llama') {
+    final tokens = gguf.stringArray('tokenizer.ggml.tokens');
+    final scores = gguf.floatArray('tokenizer.ggml.scores');
+    if (tokens == null || tokens.isEmpty || scores == null) {
+      throw StateError('GGUF lacks tokenizer.ggml.tokens or scores');
+    }
+    if (scores.length != tokens.length) {
+      throw StateError('GGUF tokenizer.ggml.scores length mismatch');
+    }
+    final types = gguf.intArray('tokenizer.ggml.token_type');
+    if (types != null && types.length != tokens.length) {
+      throw StateError('GGUF tokenizer.ggml.token_type length mismatch');
+    }
+    final vocab = <String, int>{};
+    final addedTokens = <Map<String, Object?>>[];
+    for (var id = 0; id < tokens.length; id++) {
+      final token = tokens[id];
+      final tt = types == null ? 1 : types[id];
+      switch (tt) {
+        case 1 || 6: // NORMAL or BYTE (<0x00>..<0xFF>)
+          vocab[token] = id;
+        case 2 || 3: // UNKNOWN or CONTROL
+          addedTokens.add({'id': id, 'content': token, 'special': true});
+        case 4: // USER_DEFINED (\n, spaces, markup)
+          addedTokens.add({'id': id, 'content': token, 'special': false});
+        case 5: // UNUSED
+          break;
+        default:
+          vocab[token] = id;
+      }
+    }
+    final addSpacePrefix = m['tokenizer.ggml.add_space_prefix'] is bool
+        ? m['tokenizer.ggml.add_space_prefix'] as bool
+        : true;
+    return {
+      'version': '1.0',
+      'added_tokens': addedTokens,
+      'model': {
+        'type': 'SentencePiece',
+        'byte_fallback': true,
+        'add_space_prefix': addSpacePrefix,
+        'vocab': vocab,
+        'scores': [for (final s in scores) s.isFinite ? s : 0.0],
+      },
+    };
+  }
   if (model != 'gpt2') {
     throw StateError(
-      'unsupported GGUF tokenizer model $model (only byte-level BPE / gpt2 '
-      'is supported)',
+      'unsupported GGUF tokenizer model $model (only gpt2 and llama '
+      'SentencePiece are supported)',
     );
   }
   final tokens = gguf.stringArray('tokenizer.ggml.tokens');
@@ -1826,6 +1952,153 @@ List<String> _importLlama(
     final compared = keepQ8 ? math.min(rows, _comparedEmbedRows) : rows;
     imported[hf] = () =>
         _importedSample(gguf, t, compared, cols, format, rowMap: rowMap);
+  }
+
+  _writeBundleMetadata(
+    hfDir,
+    syntheticConfig,
+    syntheticTokenizer,
+    outDir,
+    includeGenerationConfig: true,
+  );
+  writeSafetensorsF32('$outDir/model.safetensors', small);
+  Q8Cache.writeEach(
+    '$outDir/${quantizedCacheName(c, bundleWeights)}',
+    Q8Cache.keyFor(outDir, weights: bundleWeights.name),
+    shapes,
+    (name) => produce[name]!(),
+    done: (m) {
+      if (m is NativeMatrix) m.free();
+    },
+  );
+  return hfDir == null ? const [] : _compare(hfDir, c, imported);
+}
+
+List<String> _importGemma3(
+  GgufFile gguf,
+  String ggufPath,
+  TextModelConfig c,
+  String? hfDir,
+  Map<String, Object?>? syntheticConfig,
+  Map<String, Object?>? syntheticTokenizer,
+  String outDir,
+  WeightFormat? requestedWeights,
+) {
+  final h = c.hiddenSize, f = c.intermediateSize, hd = c.headDim;
+  final keyLen = gguf.metadata['gemma3.attention.key_length'];
+  final freqBase = gguf.metadata['gemma3.rope.freq_base'];
+  if (c.architecture != ModelArchitecture.gemma3 ||
+      gguf.metadata['gemma3.block_count'] != c.numLayers ||
+      gguf.metadata['gemma3.embedding_length'] != h ||
+      gguf.metadata['gemma3.attention.head_count'] != c.numHeads ||
+      gguf.metadata['gemma3.attention.head_count_kv'] != c.numKvHeads ||
+      (keyLen != null && keyLen != hd) ||
+      gguf.metadata['gemma3.attention.sliding_window'] != c.slidingWindow ||
+      (freqBase != null && !_near(freqBase, c.fullRope.theta)) ||
+      !_near(
+        gguf.metadata['gemma3.attention.layer_norm_rms_epsilon'],
+        c.normEps,
+      )) {
+    throw StateError('$ggufPath is not this Gemma 3 model');
+  }
+  if (c.tieWordEmbeddings && gguf.tensors.containsKey('output.weight')) {
+    throw StateError('$ggufPath has an untied output head');
+  }
+
+  final small = <String, (List<int>, Float32List)>{};
+  final pending = <(String, String, GgufTensor, int, int, bool)>[];
+  final imported = <String, Float32List Function()>{};
+
+  void vector(String ggufName, String hfName, List<int> shape) {
+    final values = gguf.readFloats(
+      gguf.tensorAny(ggufName, shape.reversed.toList()),
+    );
+    small[gemma3TensorName(hfName)] = (shape, values);
+    imported[hfName] = () => values;
+  }
+
+  void matrix(
+    String ggufName,
+    String cacheName,
+    String hfName,
+    int rows,
+    int cols, {
+    bool keepQ8 = false,
+  }) {
+    final t = gguf.tensorAny(ggufName, [cols, rows]);
+    _checkMatrixLayout(t, cols);
+    pending.add((cacheName, hfName, t, rows, cols, keepQ8));
+  }
+
+  for (var i = 0; i < c.numLayers; i++) {
+    final g = 'blk.$i.';
+    final p = 'model.layers.$i.';
+    vector('${g}attn_norm.weight', '${p}input_layernorm.weight', [h]);
+    vector(
+      '${g}post_attention_norm.weight',
+      '${p}post_attention_layernorm.weight',
+      [h],
+    );
+    vector('${g}ffn_norm.weight', '${p}pre_feedforward_layernorm.weight', [h]);
+    vector(
+      '${g}post_ffw_norm.weight',
+      '${p}post_feedforward_layernorm.weight',
+      [h],
+    );
+    final ff = '${p}feed_forward.';
+    matrix('${g}ffn_gate.weight', '${ff}w1', '${p}mlp.gate_proj.weight', f, h);
+    matrix('${g}ffn_up.weight', '${ff}w3', '${p}mlp.up_proj.weight', f, h);
+    matrix('${g}ffn_down.weight', '${ff}w2', '${p}mlp.down_proj.weight', h, f);
+    final a = '${p}self_attn.';
+    vector('${g}attn_q_norm.weight', '${a}q_norm.weight', [hd]);
+    vector('${g}attn_k_norm.weight', '${a}k_norm.weight', [hd]);
+    for (final (gName, hfName, rows, cols) in [
+      ('attn_q', 'q_proj', c.numHeads * hd, h),
+      ('attn_k', 'k_proj', c.kvDim, h),
+      ('attn_v', 'v_proj', c.kvDim, h),
+      ('attn_output', 'o_proj', h, c.numHeads * hd),
+    ]) {
+      matrix('$g$gName.weight', '$a$hfName', '$a$hfName.weight', rows, cols);
+    }
+  }
+  vector('output_norm.weight', 'model.norm.weight', [h]);
+  matrix(
+    'token_embd.weight',
+    _embedName,
+    _embedName,
+    c.vocabSize,
+    h,
+    keepQ8: true,
+  );
+  if (!c.tieWordEmbeddings) {
+    matrix(
+      'output.weight',
+      _lmHeadName,
+      _lmHeadName,
+      c.vocabSize,
+      h,
+      keepQ8: true,
+    );
+  }
+
+  final has4BitBody = pending.any(
+    (p) => !p.$6 && (p.$3.type == GgufType.q4_0 || p.$3.type == GgufType.q4K),
+  );
+  final bundleWeights =
+      requestedWeights ?? (has4BitBody ? WeightFormat.q4 : WeightFormat.q8);
+  final shapes = <(String, String, int, int)>[];
+  final produce = <String, CachedMatrix Function()>{};
+  for (final (cacheName, hfName, t, rows, cols, keepQ8) in pending) {
+    final format = _targetMatrixFormat(
+      t.type,
+      bundleWeights: bundleWeights,
+      explicitWeights: requestedWeights != null,
+      keepQ8: keepQ8,
+    );
+    shapes.add((cacheName, format, rows, cols));
+    produce[cacheName] = () => _convertGgufMatrix(gguf, t, rows, cols, format);
+    final compared = keepQ8 ? math.min(rows, _comparedEmbedRows) : rows;
+    imported[hfName] = () => _importedSample(gguf, t, compared, cols, format);
   }
 
   _writeBundleMetadata(

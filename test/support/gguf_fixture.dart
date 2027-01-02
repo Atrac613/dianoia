@@ -48,6 +48,17 @@ void writeTestGguf(
       for (final item in v) {
         _string(header, item);
       }
+    } else if (v is bool) {
+      _number(header, 7, 4);
+      header.addByte(v ? 1 : 0);
+    } else if (v is List<double>) {
+      _number(header, 9, 4);
+      _number(header, 6, 4);
+      _number(header, v.length, 8);
+      for (final item in v) {
+        final data = ByteData(4)..setFloat32(0, item, Endian.little);
+        header.add(data.buffer.asUint8List());
+      }
     } else if (v is List<int>) {
       _number(header, 9, 4);
       _number(header, 5, 4);

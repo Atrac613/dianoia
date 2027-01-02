@@ -468,7 +468,7 @@ void main() {
           ),
         );
 
-        // 3. SentencePiece (non-gpt2) tokenizer rejected loudly.
+        // 3. Unsupported tokenizer model (e.g. WordPiece / bert) rejected loudly.
         final spPath = '${root.path}/sp.gguf';
         writeTestGguf(
           spPath,
@@ -479,7 +479,7 @@ void main() {
             'llama.feed_forward_length': 64,
             'llama.attention.head_count': 4,
             'llama.attention.layer_norm_rms_epsilon': 1e-5,
-            'tokenizer.ggml.model': 'llama',
+            'tokenizer.ggml.model': 'bert',
             'tokenizer.ggml.tokens': ['a'],
             'tokenizer.ggml.merges': const <String>[],
             'tokenizer.ggml.eos_token_id': 0,
@@ -494,7 +494,7 @@ void main() {
             isA<StateError>().having(
               (e) => e.message,
               'message',
-              contains('tokenizer model llama'),
+              contains('tokenizer model bert'),
             ),
           ),
         );

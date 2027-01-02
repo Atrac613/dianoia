@@ -1,18 +1,16 @@
-/// The byte-level BPE tokenizers of LFM3 and Qwen3, reimplemented from
-/// tokenizer.json.
+/// Byte-level BPE (LFM3, Qwen3, Qwen2, Llama 3) and SentencePiece BPE
+/// (Gemma 3) tokenizers, loaded from `tokenizer.json`.
 ///
-/// Encoding runs the same four stages as Hugging Face tokenizers:
+/// Encoding runs four stages:
 ///
-/// 1. Added tokens (`<|im_start|>`, `<tool_call>`, ...) are cut out of the
-///    text first, leftmost-longest. None of them strip neighbouring spaces.
-/// 2. The rest is split by the pre-tokenizer regex (contractions, letter
-///    runs, digit runs, symbol runs, newlines, other whitespace). LFM3 keeps
-///    up to three digits together, Qwen3 one.
-/// 3. Each piece's UTF-8 bytes are mapped to printable characters with
-///    GPT-2's byte-to-unicode table, so every byte has a vocabulary entry.
-/// 4. BPE: with `ignore_merges` (LFM3), a piece that is itself in the
-///    vocabulary becomes one token. Otherwise the lowest-ranked adjacent
-///    pair is merged until no ranked pair is left.
+/// 1. Added tokens (`<|im_start|>`, `<start_of_turn>`, ...) are cut out of
+///    the text first, leftmost-longest via a prefix trie.
+/// 2. For byte-level BPE, plain segments are split by the pre-tokenizer regex,
+///    UTF-8 bytes are mapped through GPT-2's byte-to-unicode table, and BPE
+///    merges apply by rank (or whole-piece lookup with `ignore_merges`).
+/// 3. For SentencePiece BPE, spaces map to `▁` (U+2581), adjacent runes merge
+///    by SentencePiece score (or BPE rank), and unmapped code points fall back
+///    to UTF-8 byte tokens (`<0x00>`..`<0xFF>`).
 ///
 /// Known gaps: Dart's `\s` (JavaScript semantics) and the Oniguruma `\s`
 /// used by tokenizers disagree on U+0085 and U+FEFF, neither of which
@@ -25,9 +23,68 @@ library;
 
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 /// Older name of [BpeTokenizer], from when LFM3 was the only family.
 typedef Lfm3Tokenizer = BpeTokenizer;
+
+final class _TrieNode {
+  final Map<int, _TrieNode> children = {};
+  String? content;
+}
+
+final class _MergeCand {
+  const _MergeCand(this.left, this.right, this.score, this.mergedLen);
+  final int left, right, mergedLen;
+
+  /// Higher priority wins (SentencePiece score, or negated BPE merge rank).
+  final double score;
+
+  bool beats(_MergeCand other) =>
+      score > other.score || (score == other.score && left < other.left);
+}
+
+final class _MergeHeap {
+  final List<_MergeCand> _items = [];
+
+  bool get isNotEmpty => _items.isNotEmpty;
+
+  void push(_MergeCand item) {
+    _items.add(item);
+    var i = _items.length - 1;
+    while (i > 0) {
+      final parent = (i - 1) >> 1;
+      if (!_items[i].beats(_items[parent])) break;
+      final tmp = _items[parent];
+      _items[parent] = _items[i];
+      _items[i] = tmp;
+      i = parent;
+    }
+  }
+
+  _MergeCand pop() {
+    final top = _items.first;
+    final last = _items.removeLast();
+    if (_items.isNotEmpty) {
+      _items[0] = last;
+      var i = 0;
+      final n = _items.length;
+      while (true) {
+        final l = (i << 1) + 1;
+        final r = l + 1;
+        var best = i;
+        if (l < n && _items[l].beats(_items[best])) best = l;
+        if (r < n && _items[r].beats(_items[best])) best = r;
+        if (best == i) break;
+        final tmp = _items[best];
+        _items[best] = _items[i];
+        _items[i] = tmp;
+        i = best;
+      }
+    }
+    return top;
+  }
+}
 
 final class BpeTokenizer {
   BpeTokenizer._(
@@ -37,8 +94,19 @@ final class BpeTokenizer {
     this._special,
     this._pieceOf,
     this._pretokenizer,
-    this._ignoreMerges,
-  );
+    this._ignoreMerges, {
+    bool isSentencePiece = false,
+    bool addSpacePrefix = false,
+    Float32List? spmScores,
+    List<int>? byteTokens,
+    Map<int, int>? byteOfToken,
+    int? unkId,
+  }) : _isSentencePiece = isSentencePiece,
+       _addSpacePrefix = addSpacePrefix,
+       _spmScores = spmScores,
+       _byteTokens = byteTokens,
+       _byteOfToken = byteOfToken,
+       _unkId = unkId;
 
   /// VL bundles normally copy the checkpoint tokenizer into the backbone.
   /// Validate both files, but build the vocabulary only once when they match.
@@ -55,7 +123,85 @@ final class BpeTokenizer {
   factory BpeTokenizer._parse(String source) {
     final json = jsonDecode(source) as Map<String, Object?>;
     final model = json['model'] as Map<String, Object?>;
-    if (model['type'] != 'BPE' || model['byte_fallback'] == true) {
+    final modelType = model['type'];
+    final addedTokens = ((json['added_tokens'] as List?) ?? const [])
+        .cast<Map<String, Object?>>();
+    final added = <String, int>{
+      for (final token in addedTokens)
+        token['content'] as String: token['id'] as int,
+    };
+    final special = <int>{
+      for (final token in addedTokens)
+        if (token['special'] == true) token['id'] as int,
+    };
+
+    final isSpm =
+        modelType == 'SentencePiece' ||
+        (modelType == 'BPE' && model['byte_fallback'] == true);
+    if (isSpm) {
+      final vocab = (model['vocab'] as Map<String, Object?>)
+          .cast<String, int>();
+      final ranks = <String, int>{};
+      Float32List? spmScores;
+      if (modelType == 'SentencePiece') {
+        final rawScores = model['scores'] as List?;
+        if (rawScores == null) {
+          throw const FormatException(
+            'tokenizer.json: SentencePiece model lacks scores',
+          );
+        }
+        spmScores = Float32List(rawScores.length);
+        for (var i = 0; i < rawScores.length; i++) {
+          spmScores[i] = (rawScores[i] as num).toDouble();
+        }
+      } else {
+        final merges = model['merges'] as List? ?? const [];
+        for (var i = 0; i < merges.length; i++) {
+          final merge = merges[i];
+          final key = merge is List
+              ? '${merge[0]} ${merge[1]}'
+              : merge as String;
+          ranks.putIfAbsent(key, () => i);
+        }
+      }
+      final pieceOf = <int, String>{
+        for (final MapEntry(:key, :value) in vocab.entries) value: key,
+        for (final MapEntry(:key, :value) in added.entries) value: key,
+      };
+      final byteTokens = List<int>.filled(256, -1);
+      final byteOfToken = <int, int>{};
+      var foundBytes = 0;
+      for (var b = 0; b < 256; b++) {
+        final hex = b.toRadixString(16).toUpperCase().padLeft(2, '0');
+        final id = vocab['<0x$hex>'];
+        if (id != null) {
+          byteTokens[b] = id;
+          byteOfToken[id] = b;
+          foundBytes++;
+        }
+      }
+      final unkToken = model['unk_token'] as String?;
+      final unkId = unkToken == null
+          ? (added['<unk>'] ?? vocab['<unk>'])
+          : (added[unkToken] ?? vocab[unkToken]);
+      return BpeTokenizer._(
+        vocab,
+        ranks,
+        added,
+        special,
+        pieceOf,
+        null,
+        false,
+        isSentencePiece: true,
+        addSpacePrefix: model['add_space_prefix'] == true,
+        spmScores: spmScores,
+        byteTokens: foundBytes == 256 ? byteTokens : null,
+        byteOfToken: foundBytes > 0 ? byteOfToken : null,
+        unkId: unkId,
+      );
+    }
+
+    if (modelType != 'BPE') {
       throw const FormatException('tokenizer.json: expected byte-level BPE');
     }
     final normalizer = json['normalizer'] as Map<String, Object?>?;
@@ -73,16 +219,6 @@ final class BpeTokenizer {
       final key = merge is List ? '${merge[0]} ${merge[1]}' : merge as String;
       ranks.putIfAbsent(key, () => i);
     }
-    final addedTokens = (json['added_tokens'] as List)
-        .cast<Map<String, Object?>>();
-    final added = <String, int>{
-      for (final token in addedTokens)
-        token['content'] as String: token['id'] as int,
-    };
-    final special = <int>{
-      for (final token in addedTokens)
-        if (token['special'] == true) token['id'] as int,
-    };
     final pieceOf = <int, String>{
       for (final MapEntry(:key, :value) in vocab.entries) value: key,
       for (final MapEntry(:key, :value) in added.entries) value: key,
@@ -153,21 +289,29 @@ final class BpeTokenizer {
   /// Ids of added tokens marked special (skipped by [decode] on request).
   final Set<int> _special;
   final Map<int, String> _pieceOf;
-  final RegExp _pretokenizer;
+  final RegExp? _pretokenizer;
 
   /// Whether a piece found whole in the vocabulary skips the merges.
   final bool _ignoreMerges;
+  final bool _isSentencePiece;
+  final bool _addSpacePrefix;
+  final Float32List? _spmScores;
+  final List<int>? _byteTokens;
+  final Map<int, int>? _byteOfToken;
+  final int? _unkId;
   final Map<String, List<int>> _cache = {};
 
-  late final Map<int, List<String>> _addedByFirstUnit = () {
-    final byFirst = <int, List<String>>{};
+  late final _TrieNode _addedTrie = () {
+    final root = _TrieNode();
     for (final content in _added.keys) {
-      byFirst.putIfAbsent(content.codeUnitAt(0), () => []).add(content);
+      if (content.isEmpty) continue;
+      var node = root;
+      for (var i = 0; i < content.length; i++) {
+        node = node.children.putIfAbsent(content.codeUnitAt(i), _TrieNode.new);
+      }
+      node.content = content;
     }
-    for (final list in byFirst.values) {
-      list.sort((a, b) => b.length.compareTo(a.length));
-    }
-    return byFirst;
+    return root;
   }();
 
   static final List<String> _byteToChar = _buildByteToChar();
@@ -181,9 +325,13 @@ final class BpeTokenizer {
   /// The first added token spelled out in [text], or null. [encode] turns
   /// such spellings into control tokens, so text that must stay plain (a
   /// typed question, a replayed answer) is checked with this first.
+  /// For SentencePiece tokenizers, only special control tokens are flagged
+  /// (user-defined whitespace/markup tokens like `\n` or `  ` stay plain).
   String? addedTokenIn(String text) {
     for (var i = 0; i < text.length; i++) {
-      if (_addedAt(text, i) case final match?) return match;
+      if (_addedAt(text, i) case final match?) {
+        if (!_isSentencePiece || _special.contains(_added[match])) return match;
+      }
     }
     return null;
   }
@@ -192,25 +340,53 @@ final class BpeTokenizer {
     final ids = <int>[];
     var plainStart = 0;
     var i = 0;
+    var atStart = true;
     while (i < text.length) {
       final match = _addedAt(text, i);
       if (match == null) {
         i++;
         continue;
       }
-      _encodePlain(text.substring(plainStart, i), ids);
+      if (i > plainStart) {
+        _encodePlain(text.substring(plainStart, i), ids, atStart: atStart);
+        atStart = false;
+      }
       ids.add(_added[match]!);
+      if (_special.contains(_added[match])) atStart = true;
       i += match.length;
       plainStart = i;
     }
-    _encodePlain(text.substring(plainStart), ids);
+    if (plainStart < text.length) {
+      _encodePlain(text.substring(plainStart), ids, atStart: atStart);
+    }
     return ids;
   }
 
   /// The text of [ids]; with [skipSpecialTokens], without the added tokens
-  /// marked special (`<|im_end|>`, but not Qwen3's `<think>`).
+  /// marked special (`<|im_end|>`, `<end_of_turn>`, but not Qwen3's `<think>`).
   String decode(List<int> ids, {bool skipSpecialTokens = false}) {
     final bytes = <int>[];
+    if (_isSentencePiece) {
+      final byteMap = _byteOfToken;
+      for (final id in ids) {
+        if (skipSpecialTokens && _special.contains(id)) continue;
+        if (byteMap != null) {
+          final b = byteMap[id];
+          if (b != null) {
+            bytes.add(b);
+            continue;
+          }
+        }
+        final piece = _pieceOf[id];
+        if (piece == null) continue;
+        if (_added.containsKey(piece)) {
+          bytes.addAll(utf8.encode(piece));
+        } else {
+          bytes.addAll(utf8.encode(piece.replaceAll('\u2581', ' ')));
+        }
+      }
+      return utf8.decode(bytes, allowMalformed: true);
+    }
     for (final id in ids) {
       if (skipSpecialTokens && _special.contains(id)) continue;
       final piece = _pieceOf[id];
@@ -227,18 +403,26 @@ final class BpeTokenizer {
   }
 
   String? _addedAt(String text, int i) {
-    final candidates = _addedByFirstUnit[text.codeUnitAt(i)];
-    if (candidates == null) return null;
-    for (final content in candidates) {
-      if (text.startsWith(content, i)) return content;
+    var node = _addedTrie;
+    String? best;
+    for (var j = i; j < text.length; j++) {
+      final next = node.children[text.codeUnitAt(j)];
+      if (next == null) break;
+      node = next;
+      if (node.content != null) best = node.content;
     }
-    return null;
+    return best;
   }
 
-  void _encodePlain(String text, List<int> ids) {
+  void _encodePlain(String text, List<int> ids, {required bool atStart}) {
     if (text.isEmpty) return;
+    if (_isSentencePiece) {
+      _encodeSentencePiece(text, ids, atStart: atStart);
+      return;
+    }
+    final pretokenizer = _pretokenizer!;
     var last = 0;
-    for (final match in _pretokenizer.allMatches(text)) {
+    for (final match in pretokenizer.allMatches(text)) {
       // The pattern covers every character, but keep any gap as a piece
       // rather than dropping text silently.
       if (match.start > last) {
@@ -248,6 +432,88 @@ final class BpeTokenizer {
       last = match.end;
     }
     if (last < text.length) ids.addAll(_bpe(text.substring(last)));
+  }
+
+  void _encodeSentencePiece(
+    String text,
+    List<int> ids, {
+    required bool atStart,
+  }) {
+    final replaced = text.replaceAll(' ', '\u2581');
+    final normalized = _addSpacePrefix && atStart
+        ? '\u2581$replaced'
+        : replaced;
+    final syms = <String>[
+      for (final rune in normalized.runes) String.fromCharCode(rune),
+    ];
+    final n = syms.length;
+    if (n == 0) return;
+
+    final prev = Int32List(n);
+    final next = Int32List(n);
+    final alive = Uint8List(n);
+    for (var i = 0; i < n; i++) {
+      prev[i] = i - 1;
+      next[i] = i + 1 < n ? i + 1 : -1;
+      alive[i] = 1;
+    }
+
+    final heap = _MergeHeap();
+    final scores = _spmScores;
+    void tryPush(int l, int r) {
+      if (l < 0 || r < 0) return;
+      final merged = '${syms[l]}${syms[r]}';
+      if (scores != null) {
+        final id = _vocab[merged];
+        if (id != null && id < scores.length) {
+          heap.push(_MergeCand(l, r, scores[id], merged.length));
+        }
+      } else {
+        final rank = _ranks['${syms[l]} ${syms[r]}'];
+        if (rank != null) {
+          heap.push(_MergeCand(l, r, -rank.toDouble(), merged.length));
+        }
+      }
+    }
+
+    for (var i = 0; i + 1 < n; i++) {
+      tryPush(i, i + 1);
+    }
+
+    while (heap.isNotEmpty) {
+      final cand = heap.pop();
+      final l = cand.left, r = cand.right;
+      if (alive[l] == 0 ||
+          alive[r] == 0 ||
+          next[l] != r ||
+          syms[l].length + syms[r].length != cand.mergedLen) {
+        continue;
+      }
+      syms[l] = '${syms[l]}${syms[r]}';
+      alive[r] = 0;
+      final nr = next[r];
+      next[l] = nr;
+      if (nr >= 0) prev[nr] = l;
+      tryPush(prev[l], l);
+      tryPush(l, nr);
+    }
+
+    final bytesMap = _byteTokens;
+    for (var i = 0; i >= 0; i = next[i]) {
+      final sym = syms[i];
+      final id = _vocab[sym];
+      if (id != null) {
+        ids.add(id);
+      } else if (bytesMap != null) {
+        for (final b in utf8.encode(sym)) {
+          ids.add(bytesMap[b]);
+        }
+      } else if (_unkId != null) {
+        ids.add(_unkId);
+      } else {
+        throw StateError('symbol ${jsonEncode(sym)} has no vocabulary id');
+      }
+    }
   }
 
   List<int> _bpe(String piece) {

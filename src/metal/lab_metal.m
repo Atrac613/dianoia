@@ -1425,6 +1425,17 @@ kernel void swiglu(device float* g [[buffer(0)]],
   g[i] = (a / (1.0f + exp(-a))) * u[i];
 }
 
+// g = gelu_tanh(g) * u (PyTorch gelu(approximate='tanh'), used by Gemma 3).
+kernel void geglu(device float* g [[buffer(0)]],
+                  device const float* u [[buffer(1)]],
+                  constant uint& count [[buffer(2)]],
+                  uint i [[thread_position_in_grid]]) {
+  if (i >= count) return;
+  const float a = g[i];
+  const float arg = clamp(0.7978845608f * (a + 0.044715f * a * a * a), -20.0f, 20.0f);
+  g[i] = 0.5f * a * (1.0f + tanh(arg)) * u[i];
+}
+
 struct SteerParams {
   uint cols;
   uint mode;
@@ -1480,7 +1491,7 @@ static id<MTLCommandQueue> gQueue;
 static __unsafe_unretained id<MTLComputePipelineState> gGemvQ8Rows[2], gGemvQ4Rows[2];
 static id<MTLComputePipelineState> gDecodePipelines[4];  // keeps them alive
 static id<MTLComputePipelineState> gGemvQ8, gGemmQ8, gGemvQ4, gGemmQ4, gGemmF32, gTouch, gRmsNorm, gHeadNormRope, gConv,
-    gVisionConv, gAudioConv2d, gAudioBiasSilu, gAttention, gAttentionSplit, gAttentionMerge, gSwiglu, gCopy, gSteer, gAdd, gAttentionF16,
+    gVisionConv, gAudioConv2d, gAudioBiasSilu, gAttention, gAttentionSplit, gAttentionMerge, gSwiglu, gGeglu, gCopy, gSteer, gAdd, gAttentionF16,
     gAttentionSplitF16, gF32ToF16, gAttentionLong, gAttentionLongF16, gAttentionTilesF32_64,
     gAttentionTilesF32_128, gAttentionTilesF16_128;
 static double gLastGpuMs;
@@ -1599,12 +1610,13 @@ int64_t lab_gpu_init(void) {
     gAttentionLongF16 = pipeline(library, @"attention_long_f16");
     gF32ToF16 = pipeline(library, @"f32_to_f16");
     gSwiglu = pipeline(library, @"swiglu");
+    gGeglu = pipeline(library, @"geglu");
     gCopy = pipeline(library, @"copy_f32");
     gSteer = pipeline(library, @"steer");
     gAdd = pipeline(library, @"add_f32");
     gReady = gGemvQ8Rows[0] && gGemvQ8Rows[1] && gGemvQ4Rows[0] && gGemvQ4Rows[1] && gGemvQ8 &&
              gGemmQ8 && gGemvQ4 && gGemmQ4 && gGemmF32 && gTouch && gRmsNorm && gHeadNormRope && gConv &&
-             gVisionConv && gAudioConv2d && gAudioBiasSilu && gAttention && gSwiglu && gCopy && gSteer && gAdd;
+             gVisionConv && gAudioConv2d && gAudioBiasSilu && gAttention && gSwiglu && gGeglu && gCopy && gSteer && gAdd;
     return gReady;
   }
 }
@@ -2390,6 +2402,17 @@ void lab_gpu_enc_f32_to_f16(int64_t src, int64_t srcOffset, int64_t dst, int64_t
 void lab_gpu_enc_swiglu(int64_t g, int64_t u, int64_t count) {
   const uint32_t n = (uint32_t)count;
   [gEnc setComputePipelineState:gSwiglu];
+  [gEnc setBuffer:gTable[g] offset:0 atIndex:0];
+  [gEnc setBuffer:gTable[u] offset:0 atIndex:1];
+  [gEnc setBytes:&n length:sizeof n atIndex:2];
+  [gEnc dispatchThreads:MTLSizeMake((NSUInteger)count, 1, 1)
+      threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+  profiled(kKindSwiglu);
+}
+
+void lab_gpu_enc_geglu(int64_t g, int64_t u, int64_t count) {
+  const uint32_t n = (uint32_t)count;
+  [gEnc setComputePipelineState:gGeglu];
   [gEnc setBuffer:gTable[g] offset:0 atIndex:0];
   [gEnc setBuffer:gTable[u] offset:0 atIndex:1];
   [gEnc setBytes:&n length:sizeof n atIndex:2];

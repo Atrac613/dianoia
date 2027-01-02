@@ -500,10 +500,23 @@ final class LayerShard {
     } else {
       ffn.w1.apply(a, _g, n);
       ffn.w3.apply(a, _u, n);
-      for (var j = 0; j < n * width; j++) {
-        final g = _g[j];
-        _g[j] = g / (1 + math.exp(-g));
-        _g[j] = _g[j] * _u[j];
+      if (config.useGeglu) {
+        for (var j = 0; j < n * width; j++) {
+          final g = _g[j];
+          final arg = (0.7978845608028654 * (g + 0.044715 * g * g * g)).clamp(
+            -20.0,
+            20.0,
+          );
+          final e2 = math.exp(2 * arg);
+          final tanh = (e2 - 1) / (e2 + 1);
+          _g[j] = 0.5 * g * (1 + tanh) * _u[j];
+        }
+      } else {
+        for (var j = 0; j < n * width; j++) {
+          final g = _g[j];
+          _g[j] = g / (1 + math.exp(-g));
+          _g[j] = _g[j] * _u[j];
+        }
       }
       ffn.w2.apply(_g, _out, n);
     }
