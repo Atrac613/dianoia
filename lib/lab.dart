@@ -41,6 +41,7 @@ export 'src/ops.dart';
 export 'src/q8_cache.dart';
 export 'src/quant.dart';
 export 'src/llama3_chat_format.dart';
+export 'src/qwen2_chat_format.dart';
 export 'src/qwen3_chat_format.dart';
 export 'src/safetensors.dart';
 export 'src/sampler.dart';

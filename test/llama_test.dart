@@ -187,6 +187,7 @@ void _writeSyntheticLlamaGguf(
         GgufType.f16 => encodeF16(values),
         GgufType.bf16 => encodeBf16(values),
         GgufType.q4_0 => quantizeQ4_0(values),
+        GgufType.q5_0 => quantizeQ5_0(values),
         GgufType.q8_0 => quantizeQ8_0(values),
         GgufType.q4K => quantizeQ4K(values),
         GgufType.q5K => quantizeQ5K(values),

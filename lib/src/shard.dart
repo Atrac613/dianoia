@@ -71,6 +71,9 @@ final class _AttentionShard {
     required this.o,
     required this.qNorm,
     required this.kNorm,
+    this.qBias,
+    this.kBias,
+    this.vBias,
     required this.keys,
     required this.values,
     required this.sliding,
@@ -83,6 +86,7 @@ final class _AttentionShard {
   /// Per-head output gate rows, or null where heads are not gated.
   final Linear? gate;
   final Float32List? qNorm, kNorm;
+  final Float32List? qBias, kBias, vBias;
 
   /// [maxSeq, (kv1 - kv0) * headDim]: Float32List, or Uint16List half bit
   /// patterns (KvCacheFormat.f16).
@@ -298,6 +302,27 @@ final class LayerShard {
               ),
               qNorm: c.qkNorm ? st.readF32('${a}q_norm.weight', [hd]) : null,
               kNorm: c.qkNorm ? st.readF32('${a}k_norm.weight', [hd]) : null,
+              qBias: c.attentionBias
+                  ? Float32List.sublistView(
+                      st.readF32('${a}q_proj.bias', [qDim]),
+                      h0 * hd,
+                      h1 * hd,
+                    )
+                  : null,
+              kBias: c.attentionBias
+                  ? Float32List.sublistView(
+                      st.readF32('${a}k_proj.bias', [c.kvDim]),
+                      kv0 * hd,
+                      kv1 * hd,
+                    )
+                  : null,
+              vBias: c.attentionBias
+                  ? Float32List.sublistView(
+                      st.readF32('${a}v_proj.bias', [c.kvDim]),
+                      kv0 * hd,
+                      kv1 * hd,
+                    )
+                  : null,
               keys: cacheRows(maxSeq * (kv1 - kv0) * hd),
               values: cacheRows(maxSeq * (kv1 - kv0) * hd),
               sliding: type == LayerType.slidingAttention,
@@ -396,6 +421,16 @@ final class LayerShard {
   late final Float32List _g = Float32List(maxChunk * config.intermediateSize);
   late final Float32List _u = Float32List(maxChunk * config.intermediateSize);
   late final Float32List _logits = Float32List(_lmHead.rows);
+
+  /// Adds a row bias vector [bias] of length [cols] to each of [rows] rows in [x].
+  static void _addBias(Float32List x, Float32List bias, int rows, int cols) {
+    for (var r = 0; r < rows; r++) {
+      final base = r * cols;
+      for (var c = 0; c < cols; c++) {
+        x[base + c] += bias[c];
+      }
+    }
+  }
 
   /// Clears the conv histories so the next call starts a new sequence. KV
   /// cache rows are overwritten before they are read, so they need no reset.
@@ -553,6 +588,11 @@ final class LayerShard {
     att.q.apply(a, _q, n);
     att.k.apply(a, _k, n);
     att.v.apply(a, _v, n);
+    if (att.qBias case final qb?) {
+      _addBias(_q, qb, n, qDim);
+      _addBias(_k, att.kBias!, n, kvDim);
+      _addBias(_v, att.vBias!, n, kvDim);
+    }
     att.gate?.apply(a, _gate, n);
     for (var t = 0; t < n; t++) {
       final pos = position + t;

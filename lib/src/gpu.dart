@@ -541,6 +541,9 @@ final class _Layer {
   int qNorm = -1,
       kNorm =
           -1; // byte offsets in the small-tensor buffer, or -1 without QK-norm
+  int qBias = -1,
+      kBias = -1,
+      vBias = -1; // byte offsets, or -1 without attention bias
   int keys = -1, values = -1; // buffer handles
   bool sliding = false;
 }
@@ -624,6 +627,11 @@ final class GpuForward {
     final steers =
         libPath == null ||
         DynamicLibrary.open(libPath).providesSymbol('lab_gpu_enc_steer');
+    if (config.attentionBias && !steers) {
+      throw UnsupportedError(
+        'attention bias needs lab_gpu_enc_steer in the GPU library',
+      );
+    }
     // ...or split attention (attentionSplitFrom).
     final splits =
         libPath == null ||
@@ -1271,6 +1279,15 @@ final class GpuForward {
             ..kNorm = c.qkNorm
                 ? place(st.readF32('${a}k_norm.weight', [hd]))
                 : -1
+            ..qBias = c.attentionBias
+                ? place(st.readF32('${a}q_proj.bias', [c.numHeads * hd]))
+                : -1
+            ..kBias = c.attentionBias
+                ? place(st.readF32('${a}k_proj.bias', [c.kvDim]))
+                : -1
+            ..vBias = c.attentionBias
+                ? place(st.readF32('${a}v_proj.bias', [c.kvDim]))
+                : -1
             ..keys = _newBuffer(cacheFloats).handle
             ..values = _newBuffer(cacheFloats).handle
             ..sliding = c.layerTypes[i] == LayerType.slidingAttention;
@@ -1554,6 +1571,21 @@ final class GpuForward {
         matmul(l.q!, _a, _q.handle);
         matmul(l.k!, _a, kOut, kvOffset);
         matmul(l.v!, _a, vOut, kvOffset);
+        if (l.qBias >= 0) {
+          _steer(
+            _q.handle,
+            0,
+            _small.handle,
+            l.qBias,
+            n,
+            c.numHeads * hd,
+            0,
+            1,
+          );
+          _steer(kOut, kvOffset, _small.handle, l.kBias, n, c.kvDim, 0, 1);
+          _steer(vOut, kvOffset, _small.handle, l.vBias, n, c.kvDim, 0, 1);
+          dispatched += 3;
+        }
         if (l.gate case final gate?) matmul(gate, _a, _gate.handle);
         headNormRope(
           _q.handle,

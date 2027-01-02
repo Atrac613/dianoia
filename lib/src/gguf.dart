@@ -1,11 +1,11 @@
-/// Reading llama.cpp's GGUF files, and importing LFM3, Qwen3 and Llama
+/// Reading llama.cpp's GGUF files, and importing LFM3, Qwen3, Qwen2 and Llama
 /// GGUFs into this engine's bundle layout.
 ///
 /// GGUF: magic `GGUF`, version, tensor and metadata counts, metadata as
 /// typed key-value pairs, tensor infos (name, dims with the fastest first,
 /// type, offset), then tensor data from the next multiple of
 /// `general.alignment` (32 by default). Supported tensor types: F32, F16,
-/// BF16, Q4_0, Q8_0, Q4_K, Q5_K and Q6_K.
+/// BF16, Q4_0, Q5_0, Q8_0, Q4_K, Q5_K and Q6_K.
 library;
 
 import 'dart:convert';
@@ -26,6 +26,7 @@ enum GgufType {
   f16(1, 1, 2),
   bf16(30, 1, 2),
   q4_0(2, 32, 18),
+  q5_0(6, 32, 22),
   q8_0(8, 32, 34),
   q4K(12, 256, 144),
   q5K(13, 256, 176),
@@ -588,6 +589,16 @@ List<String> importGguf(
         outDir,
         weights,
       ),
+      'qwen2' => _importQwen2(
+        gguf,
+        ggufPath,
+        c,
+        hfDir,
+        syntheticConfig,
+        syntheticTokenizer,
+        outDir,
+        weights,
+      ),
       'llama' => _importLlama(
         gguf,
         ggufPath,
@@ -625,15 +636,23 @@ Map<String, Object?> ggufConfigJson(GgufFile gguf) {
   final tied = !gguf.tensors.containsKey('output.weight');
 
   // Fail loudly if the GGUF carries attention or MLP biases we do not run.
-  for (final suffix in const [
-    'attn_q.bias',
-    'attn_k.bias',
-    'attn_v.bias',
-    'attn_output.bias',
-    'ffn_gate.bias',
-    'ffn_up.bias',
-    'ffn_down.bias',
-  ]) {
+  final disallowedBiases = arch == 'qwen2'
+      ? const [
+          'attn_output.bias',
+          'ffn_gate.bias',
+          'ffn_up.bias',
+          'ffn_down.bias',
+        ]
+      : const [
+          'attn_q.bias',
+          'attn_k.bias',
+          'attn_v.bias',
+          'attn_output.bias',
+          'ffn_gate.bias',
+          'ffn_up.bias',
+          'ffn_down.bias',
+        ];
+  for (final suffix in disallowedBiases) {
     if (gguf.tensors.containsKey('blk.0.$suffix')) {
       throw StateError('GGUF tensor blk.0.$suffix is not supported');
     }
@@ -658,7 +677,7 @@ Map<String, Object?> ggufConfigJson(GgufFile gguf) {
   final tokens = gguf.stringArray('tokenizer.ggml.tokens');
   if (tokens != null) {
     final extraMarkers = switch (arch) {
-      'qwen3' => const ['<|im_end|>', '<|endoftext|>'],
+      'qwen3' || 'qwen2' => const ['<|im_end|>', '<|endoftext|>'],
       'llama' => const ['<|eot_id|>', '<|eom_id|>', '<|end_of_text|>'],
       'lfm3' => const ['<|im_end|>'],
       _ => const <String>[],
@@ -707,6 +726,42 @@ Map<String, Object?> ggufConfigJson(GgufFile gguf) {
         'rope_scaling': null,
         'tie_word_embeddings': tied,
         'attention_bias': false,
+        'use_sliding_window': false,
+        'eos_token_id': eos,
+      };
+    case 'qwen2':
+      final sw = m['qwen2.attention.sliding_window'];
+      if (sw is int && sw > 0) {
+        throw StateError('Qwen2 GGUF sliding window is not supported');
+      }
+      final scalingType = m['qwen2.rope.scaling.type'];
+      if (scalingType is String &&
+          scalingType != 'none' &&
+          scalingType != 'default') {
+        throw StateError('unsupported Qwen2 GGUF rope scaling $scalingType');
+      }
+      final h = reqInt('qwen2.embedding_length');
+      final heads = reqInt('qwen2.attention.head_count');
+      final kvHeads = m['qwen2.attention.head_count_kv'] is int
+          ? m['qwen2.attention.head_count_kv'] as int
+          : heads;
+      final hd = m['qwen2.attention.key_length'] is int
+          ? m['qwen2.attention.key_length'] as int
+          : h ~/ heads;
+      return {
+        'model_type': 'qwen2',
+        'hidden_act': 'silu',
+        'hidden_size': h,
+        'intermediate_size': reqInt('qwen2.feed_forward_length'),
+        'num_hidden_layers': reqInt('qwen2.block_count'),
+        'num_attention_heads': heads,
+        'num_key_value_heads': kvHeads,
+        'head_dim': hd,
+        'vocab_size': vocabSize,
+        'rms_norm_eps': reqNum('qwen2.attention.layer_norm_rms_epsilon'),
+        'rope_theta': reqNum('qwen2.rope.freq_base'),
+        'rope_scaling': null,
+        'tie_word_embeddings': tied,
         'use_sliding_window': false,
         'eos_token_id': eos,
       };
@@ -889,7 +944,11 @@ Map<String, Object?> ggufTokenizerJson(GgufFile gguf) {
     'llama3' ||
     'lfm2' ||
     'lfm3' => (_llamaPreRegex, true, false),
-    null when arch == 'qwen3' => (_qwen2PreRegex, false, true),
+    null when arch == 'qwen3' || arch == 'qwen2' => (
+      _qwen2PreRegex,
+      false,
+      true,
+    ),
     null when arch == 'llama' || arch == 'lfm3' => (
       _llamaPreRegex,
       true,
@@ -986,7 +1045,7 @@ String _targetMatrixFormat(
   // In auto-detected Q4 bundles (e.g. Q4_K_M), preserve higher-precision
   // body tensors (Q6_K / Q5_K / Q8_0) as Q8 instead of losing bits to Q4.
   return switch (source) {
-    GgufType.q8_0 || GgufType.q6K || GgufType.q5K => 'q8',
+    GgufType.q8_0 || GgufType.q6K || GgufType.q5K || GgufType.q5_0 => 'q8',
     _ => 'q4',
   };
 }
@@ -1078,6 +1137,8 @@ void _dequantizeContiguousRows(
           out[outOffset + 32 * b + k + 16] = d * ((byte >> 4) - 8);
         }
       }
+    case GgufType.q5_0:
+      dequantizeQ5_0(raw, 0, count * blocksPerRow, out, outOffset);
     case GgufType.q8_0:
       final blocks = count * blocksPerRow;
       final q = Int8List.sublistView(raw);
@@ -1524,6 +1585,129 @@ List<String> _importQwen3(
   return hfDir == null ? const [] : _compare(hfDir, c, imported);
 }
 
+List<String> _importQwen2(
+  GgufFile gguf,
+  String ggufPath,
+  TextModelConfig c,
+  String? hfDir,
+  Map<String, Object?>? syntheticConfig,
+  Map<String, Object?>? syntheticTokenizer,
+  String outDir,
+  WeightFormat? requestedWeights,
+) {
+  final h = c.hiddenSize, f = c.intermediateSize, hd = c.headDim;
+  final keyLen = gguf.metadata['qwen2.attention.key_length'];
+  if (c.architecture != ModelArchitecture.qwen2 ||
+      gguf.metadata['qwen2.block_count'] != c.numLayers ||
+      gguf.metadata['qwen2.embedding_length'] != h ||
+      gguf.metadata['qwen2.attention.head_count'] != c.numHeads ||
+      gguf.metadata['qwen2.attention.head_count_kv'] != c.numKvHeads ||
+      (keyLen != null && keyLen != hd) ||
+      !_near(gguf.metadata['qwen2.rope.freq_base'], c.fullRope.theta) ||
+      !_near(
+        gguf.metadata['qwen2.attention.layer_norm_rms_epsilon'],
+        c.normEps,
+      )) {
+    throw StateError('$ggufPath is not this Qwen2 model');
+  }
+  if (c.tieWordEmbeddings && gguf.tensors.containsKey('output.weight')) {
+    throw StateError('$ggufPath has an untied output head');
+  }
+
+  final small = <String, (List<int>, Float32List)>{};
+  final pending = <(String, String, GgufTensor, int, int, bool)>[];
+  final imported = <String, Float32List Function()>{};
+
+  void vector(String ggufName, String qwen, List<int> shape) {
+    final values = gguf.readFloats(
+      gguf.tensorAny(ggufName, shape.reversed.toList()),
+    );
+    small[qwen2TensorName(qwen)] = (shape, values);
+    imported[qwen] = () => values;
+  }
+
+  void matrix(
+    String ggufName,
+    String qwen,
+    int rows,
+    int cols, {
+    bool keepQ8 = false,
+  }) {
+    final t = gguf.tensorAny(ggufName, [cols, rows]);
+    _checkMatrixLayout(t, cols);
+    final engine = qwen2TensorName(qwen);
+    final cacheName = engine == _embedName || engine == _lmHeadName
+        ? engine
+        : engine.substring(0, engine.length - '.weight'.length);
+    pending.add((cacheName, qwen, t, rows, cols, keepQ8));
+  }
+
+  for (var i = 0; i < c.numLayers; i++) {
+    final g = 'blk.$i.';
+    final p = 'model.layers.$i.';
+    vector('${g}attn_norm.weight', '${p}input_layernorm.weight', [h]);
+    vector('${g}ffn_norm.weight', '${p}post_attention_layernorm.weight', [h]);
+    vector('${g}attn_q.bias', '${p}self_attn.q_proj.bias', [c.numHeads * hd]);
+    vector('${g}attn_k.bias', '${p}self_attn.k_proj.bias', [c.kvDim]);
+    vector('${g}attn_v.bias', '${p}self_attn.v_proj.bias', [c.kvDim]);
+    for (final (ggufName, qwen, rows, cols) in [
+      ('attn_q', 'self_attn.q_proj', c.numHeads * hd, h),
+      ('attn_k', 'self_attn.k_proj', c.kvDim, h),
+      ('attn_v', 'self_attn.v_proj', c.kvDim, h),
+      ('attn_output', 'self_attn.o_proj', h, c.numHeads * hd),
+      ('ffn_gate', 'mlp.gate_proj', f, h),
+      ('ffn_up', 'mlp.up_proj', f, h),
+      ('ffn_down', 'mlp.down_proj', h, f),
+    ]) {
+      matrix('$g$ggufName.weight', '$p$qwen.weight', rows, cols);
+    }
+  }
+  vector('output_norm.weight', 'model.norm.weight', [h]);
+  matrix('token_embd.weight', _embedName, c.vocabSize, h, keepQ8: true);
+  if (!c.tieWordEmbeddings) {
+    matrix('output.weight', _lmHeadName, c.vocabSize, h, keepQ8: true);
+  }
+
+  final has4BitBody = pending.any(
+    (p) => !p.$6 && (p.$3.type == GgufType.q4_0 || p.$3.type == GgufType.q4K),
+  );
+  final bundleWeights =
+      requestedWeights ?? (has4BitBody ? WeightFormat.q4 : WeightFormat.q8);
+  final shapes = <(String, String, int, int)>[];
+  final produce = <String, CachedMatrix Function()>{};
+  for (final (cacheName, qwen, t, rows, cols, keepQ8) in pending) {
+    final format = _targetMatrixFormat(
+      t.type,
+      bundleWeights: bundleWeights,
+      explicitWeights: requestedWeights != null,
+      keepQ8: keepQ8,
+    );
+    shapes.add((cacheName, format, rows, cols));
+    produce[cacheName] = () => _convertGgufMatrix(gguf, t, rows, cols, format);
+    final compared = keepQ8 ? math.min(rows, _comparedEmbedRows) : rows;
+    imported[qwen] = () => _importedSample(gguf, t, compared, cols, format);
+  }
+
+  _writeBundleMetadata(
+    hfDir,
+    syntheticConfig,
+    syntheticTokenizer,
+    outDir,
+    includeGenerationConfig: true,
+  );
+  writeSafetensorsF32('$outDir/model.safetensors', small);
+  Q8Cache.writeEach(
+    '$outDir/${quantizedCacheName(c, bundleWeights)}',
+    Q8Cache.keyFor(outDir, weights: bundleWeights.name),
+    shapes,
+    (name) => produce[name]!(),
+    done: (m) {
+      if (m is NativeMatrix) m.free();
+    },
+  );
+  return hfDir == null ? const [] : _compare(hfDir, c, imported);
+}
+
 List<String> _importLlama(
   GgufFile gguf,
   String ggufPath,
@@ -1683,6 +1867,35 @@ Float32List _dequantizeQ8(CachedMatrix m) {
     out[i] = q[i] * s[i ~/ 32];
   }
   return out;
+}
+
+/// Widens [count] Q5_0 blocks (2-byte half scale, 4-byte high-bit mask,
+/// 16 nibble bytes; 32 values per 22-byte block) starting at block [first]
+/// into [out] at [offset], as ggml's `dequantize_row_q5_0`.
+void dequantizeQ5_0(
+  Uint8List data,
+  int first,
+  int count,
+  Float32List out,
+  int offset,
+) {
+  for (var b = first; b < first + count; b++) {
+    final at = 22 * b;
+    final d = halfToDouble(data[at] | data[at + 1] << 8);
+    final qh =
+        data[at + 2] |
+        (data[at + 3] << 8) |
+        (data[at + 4] << 16) |
+        (data[at + 5] << 24);
+    final y = offset + (b - first) * 32;
+    for (var j = 0; j < 16; j++) {
+      final byte = data[at + 6 + j];
+      final xh0 = ((qh >> j) << 4) & 0x10;
+      final xh1 = (qh >> (j + 12)) & 0x10;
+      out[y + j] = d * (((byte & 0x0f) | xh0) - 16);
+      out[y + j + 16] = d * (((byte >> 4) | xh1) - 16);
+    }
+  }
 }
 
 /// Widens [values] weights of raw GGUF Q4_0 blocks (half scale, then 16

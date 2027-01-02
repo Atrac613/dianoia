@@ -140,6 +140,7 @@ Uint8List _encodeGgufTensor(Float32List values, GgufType type) =>
       GgufType.f16 => encodeF16(values),
       GgufType.bf16 => encodeBf16(values),
       GgufType.q4_0 => quantizeQ4_0(values),
+      GgufType.q5_0 => quantizeQ5_0(values),
       GgufType.q8_0 => quantizeQ8_0(values),
       GgufType.q4K => quantizeQ4K(values),
       GgufType.q5K => quantizeQ5K(values),
@@ -191,6 +192,36 @@ Uint8List quantizeQ4_0(Float32List values) {
           : (values[32 * b + k + 16] / actualD + 8.5).floor().clamp(0, 15);
       out[18 * b + 2 + k] = q0 | (q1 << 4);
     }
+  }
+  return out;
+}
+
+Uint8List quantizeQ5_0(Float32List values) {
+  final blocks = values.length ~/ 32;
+  final out = Uint8List(blocks * 22);
+  final view = ByteData.sublistView(out);
+  for (var b = 0; b < blocks; b++) {
+    var max = 0.0;
+    for (var k = 0; k < 32; k++) {
+      final v = values[32 * b + k];
+      if (v.abs() > max.abs()) max = v;
+    }
+    final half = _toHalf(max / -16);
+    view.setUint16(22 * b, half, Endian.little);
+    final d = halfToDouble(half);
+    var qh = 0;
+    for (var j = 0; j < 16; j++) {
+      final q0 = d == 0
+          ? 16
+          : (values[32 * b + j] / d + 16.5).floor().clamp(0, 31);
+      final q1 = d == 0
+          ? 16
+          : (values[32 * b + j + 16] / d + 16.5).floor().clamp(0, 31);
+      out[22 * b + 6 + j] = (q0 & 0x0f) | ((q1 & 0x0f) << 4);
+      if (q0 >= 16) qh |= 1 << j;
+      if (q1 >= 16) qh |= 1 << (j + 16);
+    }
+    view.setUint32(22 * b + 2, qh, Endian.little);
   }
   return out;
 }

@@ -13,7 +13,7 @@ import 'dart:io';
 enum LayerType { conv, fullAttention, slidingAttention }
 
 /// The checkpoint families the engine reads.
-enum ModelArchitecture { lfm3, qwen3, llama }
+enum ModelArchitecture { lfm3, qwen3, llama, qwen2 }
 
 /// How the KV cache stores keys and values. Attention reads every cached
 /// row for each token, so deep into a conversation a token reads more of
@@ -90,6 +90,7 @@ final class TextModelConfig {
     required this.sandwichNorm,
     required this.attentionOutputGate,
     required this.qkNorm,
+    required this.attentionBias,
     required this.tieWordEmbeddings,
     required this.eosTokenIds,
   });
@@ -149,6 +150,7 @@ final class TextModelConfig {
     sandwichNorm: sandwichNorm,
     attentionOutputGate: attentionOutputGate,
     qkNorm: qkNorm,
+    attentionBias: attentionBias,
     tieWordEmbeddings: tieWordEmbeddings,
     eosTokenIds: List.unmodifiable([...eosTokenIds, ...extra]),
   );
@@ -171,6 +173,8 @@ final class TextModelConfig {
         return _qwen3(json, field);
       case 'llama':
         return _llama(json, field);
+      case 'qwen2':
+        return _qwen2(json, field);
       case final type:
         throw FormatException('config.json: unsupported model_type $type');
     }
@@ -223,6 +227,7 @@ final class TextModelConfig {
       sandwichNorm: field<bool>('use_sandwich_norm'),
       attentionOutputGate: true,
       qkNorm: true,
+      attentionBias: false,
       tieWordEmbeddings: field<bool>('tie_word_embeddings'),
       eosTokenIds: List.unmodifiable(_eosIds(eos)),
     );
@@ -281,6 +286,7 @@ final class TextModelConfig {
       sandwichNorm: false,
       attentionOutputGate: false,
       qkNorm: true,
+      attentionBias: false,
       tieWordEmbeddings: tied,
       eosTokenIds: List.unmodifiable(_eosIds(eos)),
     );
@@ -412,6 +418,84 @@ final class TextModelConfig {
       sandwichNorm: false,
       attentionOutputGate: false,
       qkNorm: false,
+      attentionBias: false,
+      tieWordEmbeddings: tied,
+      eosTokenIds: List.unmodifiable(_eosIds(eos)),
+    );
+  }
+
+  /// Qwen2 / Qwen2.5 dense: every layer ungated full attention with Q/K/V
+  /// biases, no QK-norm and no sandwich norms.
+  static TextModelConfig _qwen2(
+    Map<String, Object?> json,
+    T Function<T>(String key) field,
+  ) {
+    if (json['use_sliding_window'] == true || json['rope_scaling'] != null) {
+      throw const FormatException(
+        'config.json: sliding windows and rope scaling are not supported',
+      );
+    }
+    if (json['hidden_act'] case final act? when act != 'silu') {
+      throw FormatException('config.json: unsupported hidden_act $act');
+    }
+    final hiddenSize = field<int>('hidden_size');
+    final numHeads = field<int>('num_attention_heads');
+    final numKvHeads = json['num_key_value_heads'] is int
+        ? json['num_key_value_heads'] as int
+        : numHeads;
+    final int headDim;
+    if (json['head_dim'] case final int hd) {
+      headDim = hd;
+    } else {
+      if (hiddenSize % numHeads != 0) {
+        throw const FormatException(
+          'config.json: hidden_size is not divisible by num_attention_heads',
+        );
+      }
+      headDim = hiddenSize ~/ numHeads;
+    }
+    final tied = switch (json['tie_word_embeddings']) {
+      final bool b => b,
+      null => false,
+      final other => throw FormatException(
+        'config.json: tie_word_embeddings is $other, expected bool',
+      ),
+    };
+    final ropeParameters = json['rope_parameters'];
+    final theta = ropeParameters is Map
+        ? ropeParameters['rope_theta']
+        : json['rope_theta'];
+    if (ropeParameters is Map &&
+        (ropeParameters['rope_type'] ?? 'default') != 'default') {
+      throw const FormatException('config.json: unsupported rope_type');
+    }
+    if (theta is! num) {
+      throw const FormatException('config.json: rope_theta is missing');
+    }
+    final rope = RopeSpec(theta.toDouble(), 1);
+    final eos = json['eos_token_id'];
+    return TextModelConfig._(
+      architecture: ModelArchitecture.qwen2,
+      hiddenSize: hiddenSize,
+      intermediateSize: field<int>('intermediate_size'),
+      numHeads: numHeads,
+      numKvHeads: numKvHeads,
+      headDim: headDim,
+      vocabSize: field<int>('vocab_size'),
+      convKernel: 0,
+      slidingWindow: 0,
+      normEps: field<num>('rms_norm_eps').toDouble(),
+      layerTypes: List.filled(
+        field<int>('num_hidden_layers'),
+        LayerType.fullAttention,
+        growable: false,
+      ),
+      fullRope: rope,
+      slidingRope: rope,
+      sandwichNorm: false,
+      attentionOutputGate: false,
+      qkNorm: false,
+      attentionBias: true,
       tieWordEmbeddings: tied,
       eosTokenIds: List.unmodifiable(_eosIds(eos)),
     );
@@ -438,6 +522,9 @@ final class TextModelConfig {
 
   /// Whether attention layers apply per-head RMSNorm to Q and K before RoPE.
   final bool qkNorm;
+
+  /// Whether attention layers add biases to Q, K and V projections (Qwen2.5).
+  final bool attentionBias;
 
   /// Whether the LM head shares weights with `model.embed_tokens.weight`.
   /// When false, the LM head is stored separately under `lm_head.weight`.
