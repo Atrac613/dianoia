@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/Atrac613/dianoia/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Atrac613/dianoia/actions/workflows/ci.yml)
 
-On-device text, tool calling, image chat and experimental audio in Dart.
+On-device text, tool calling, image chat and audio in Dart.
 dianoia runs **LFM3-1.7B** for text and tools, **LFM3-VL-2B** for image
 conversations, and **LFM3-Audio-2B Q4_0** for transcription, speech synthesis
 and English voice conversation. **Qwen3**, **Qwen2 / Qwen2.5** (with Q/K/V
@@ -26,20 +26,22 @@ with the language model; otherwise they run in the native CPU kernels.
 
 `package:dianoia/dianoia.dart` is the app API and may change before 1.0.
 `package:dianoia/lab.dart` exposes internals without a stability promise.
-Text-to-speech is part of the app API: `AudioSynthesizer.load` opens an
-installed LFM3-Audio or LFM3-Omni bundle and `synthesize` returns mono 24 kHz
-PCM. Experimental [audio inference](docs/lfm3_audio_support.md) beyond speech
-synthesis (transcription, live transcription and voice conversation) is
-available through research tools, `lab.dart` and the Flutter example, with
-native CPU/GPU audio encoding and CPU/Metal language inference. Audio model installation is
-available through `ModelStore`. An
-[LFM3-Omni-2B Q4_0 research path](docs/lfm3_omni_support.md) reuses the vision
-and audio implementations for image questions, transcription, speech synthesis
-and voice conversation from one model. GGUF import covers LFM3, Qwen3,
-Qwen2 / Qwen2.5 and Llama 3 / 3.1 / 3.2 (tied and untied LM heads, across
-`Q4_0`, `Q5_0`, `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`, `F16`, `BF16` and `F32`),
-including standalone single-file import without a Hugging Face directory for
-Qwen3, Qwen2.5 and Llama 3.
+Audio is part of the app API: `LocalAudioModel.load` opens an installed
+`AudioGgufSpec` or `OmniGgufSpec` bundle once and shares it across
+single-clip transcription (`transcribe`), streaming English LiveASR
+(`startLiveTranscription`), text-to-speech (`synthesize`) and multi-turn
+interleaved voice conversation (`conversation`), running the language
+backbone, 17-layer audio encoder and speech Depthformer on the GPU where
+available. `AudioSynthesizer.load` remains available when an app only needs
+text-to-speech, and `encodeSpeechWav` exports mono 24 kHz PCM as WAV. Audio
+model installation is available through `ModelStore`. See
+[audio implementation notes](docs/lfm3_audio_support.md) and the
+[LFM3-Omni-2B Q4_0 research path](docs/lfm3_omni_support.md) (which also
+covers photo-plus-voice questions and video research tools). GGUF import
+covers LFM3, Qwen3, Qwen2 / Qwen2.5 and Llama 3 / 3.1 / 3.2 (tied and untied
+LM heads, across `Q4_0`, `Q5_0`, `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`, `F16`, `BF16`
+and `F32`), including standalone single-file import without a Hugging Face
+directory for Qwen3, Qwen2.5 and Llama 3.
 
 ## Try the Flutter example
 
@@ -303,6 +305,69 @@ visual turn at a yield boundary and rolls back its draft. Context overflow also
 leaves prior history intact.
 See the [full image API guide](docs/vision_chat_api.md) for multiple images,
 interleaved messages, cancellation and image-budget details.
+
+### Audio (transcription, TTS and voice conversation)
+
+Install `AudioGgufSpec.lfm3AudioQ4` (or `OmniGgufSpec.lfm3OmniQ4`) with
+`ModelStore` and open it once with `LocalAudioModel.load`. Run it in a worker
+isolate in Flutter apps; only one operation uses the shared language model at
+a time:
+
+```dart
+import 'dart:io';
+import 'dart:typed_data';
+
+import 'package:dianoia/dianoia.dart';
+
+Future<void> runAudio(String modelsDirectory, Float32List pcm16k) async {
+  final store = ModelStore(modelsDirectory);
+  const spec = AudioGgufSpec.lfm3AudioQ4;
+  if (!store.isInstalled(spec)) {
+    await store.install(spec).drain<void>();
+  }
+  final audio = await LocalAudioModel.load(store.bundlePath(spec));
+  try {
+    // Single-clip ASR (16 kHz mono float PCM).
+    final transcript = await audio.transcribe(
+      pcm16k,
+      language: 'English', // or 'Japanese', or null for auto-detection
+      onText: (text) => true,
+    );
+    print(transcript.text);
+
+    // Streaming English LiveASR.
+    final live = await audio.startLiveTranscription(
+      onUpdate: (update) => print(update.text),
+    );
+    await live.addPcm(pcm16k);
+    final finalUpdate = await live.finish();
+    print(finalUpdate.text);
+
+    // Text-to-speech (24 kHz mono float PCM -> WAV).
+    final speech = await audio.synthesize(
+      'Hello from dianoia.',
+      language: 'en',
+      voice: 'male',
+    );
+    File('hello.wav').writeAsBytesSync(
+      encodeSpeechWav(speech.samples, sampleRate: speech.sampleRate),
+    );
+
+    // Multi-turn native interleaved voice conversation.
+    final voice = audio.conversation();
+    final reply = await voice.send(pcm16k, onText: print);
+    print('${reply.text} (${reply.seconds.toStringAsFixed(2)} s)');
+    voice.close();
+  } finally {
+    await audio.close();
+  }
+}
+```
+
+Use `audio.cancel()` to abort an active transcription, live session, synthesis
+or voice turn (throwing `AudioRequestCancelled`; `AudioSynthesisCancelled`
+implements `AudioRequestCancelled`). If your app only needs text-to-speech,
+`AudioSynthesizer.load` loads just the language model and speech generator.
 
 ### Text and tool calling
 

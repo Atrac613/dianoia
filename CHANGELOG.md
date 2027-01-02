@@ -1,3 +1,23 @@
+## 0.10.0
+
+- Promote on-device audio inference (single-clip ASR, streaming English
+  LiveASR, text-to-speech synthesis and multi-turn interleaved voice
+  conversation) to the public app API (`package:dianoia/dianoia.dart`) via
+  `LocalAudioModel`, alongside `AudioTranscriptionResult`,
+  `LiveTranscriptionSession`, `LiveTranscriptionUpdate`,
+  `VoiceConversationSession`, `AudioConversationReply` and the unified
+  cancellation exception `AudioRequestCancelled` (implemented by
+  `AudioSynthesisCancelled` for backward compatibility).
+- `LocalAudioModel.load` opens an installed `AudioGgufSpec` or `OmniGgufSpec`
+  bundle once, validates hidden-size compatibility upfront, accelerates the
+  language backbone, 17-layer audio encoder (`encoderOnGpu`) and speech
+  Depthformer (`generatorOnGpu`) on the GPU when available, serializes access
+  to the shared language model across operations and cleans up safely on
+  `cancel()` and `close()`.
+- Verified end-to-end on real `LFM3-Audio-2B-Q4` and `LFM3-Omni-2B-Q4` bundles
+  on Metal GPU across English ASR, Japanese ASR, streaming LiveASR, TTS and
+  2-turn voice conversations with KV prefix reuse and zero leaked GPU buffers.
+
 ## 0.9.0
 
 - Support **standalone single-file GGUF imports** without a Hugging Face model
