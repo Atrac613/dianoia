@@ -33,22 +33,32 @@ void writeTestGguf(
   _number(header, metadata.length, 8);
   for (final e in metadata.entries) {
     _string(header, e.key);
-    _number(
-      header,
-      e.value is String
-          ? 8
-          : e.value is double
-          ? 6
-          : 4,
-      4,
-    );
-    if (e.value is String) {
-      _string(header, e.value as String);
-    } else if (e.value is double) {
-      final data = ByteData(4)..setFloat32(0, e.value as double, Endian.little);
+    final v = e.value;
+    if (v is String) {
+      _number(header, 8, 4);
+      _string(header, v);
+    } else if (v is double) {
+      _number(header, 6, 4);
+      final data = ByteData(4)..setFloat32(0, v, Endian.little);
       header.add(data.buffer.asUint8List());
+    } else if (v is List<String>) {
+      _number(header, 9, 4);
+      _number(header, 8, 4);
+      _number(header, v.length, 8);
+      for (final item in v) {
+        _string(header, item);
+      }
+    } else if (v is List<int>) {
+      _number(header, 9, 4);
+      _number(header, 5, 4);
+      _number(header, v.length, 8);
+      for (final item in v) {
+        final data = ByteData(4)..setInt32(0, item, Endian.little);
+        header.add(data.buffer.asUint8List());
+      }
     } else {
-      _number(header, e.value as int, 4);
+      _number(header, 4, 4);
+      _number(header, v as int, 4);
     }
   }
   final payload = BytesBuilder();

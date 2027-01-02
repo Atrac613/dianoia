@@ -61,6 +61,15 @@ final class Rope {
           invFreq[j] = (1 - smooth) * freq / s.factor + smooth * freq;
         }
       }
+    } else if (spec.freqFactors case final factors?) {
+      if (factors.length != pairs) {
+        throw ArgumentError(
+          'rope freqFactors length ${factors.length} != $pairs',
+        );
+      }
+      for (var j = 0; j < pairs; j++) {
+        invFreq[j] = invFreq[j] / factors[j];
+      }
     }
     // Pairs past `pairs` keep frequency zero: they pass through unrotated.
   }

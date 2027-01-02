@@ -49,7 +49,12 @@ final class Llama3RopeScaling {
 }
 
 final class RopeSpec {
-  const RopeSpec(this.theta, this.partialRotaryFactor, {this.llama3Scaling});
+  const RopeSpec(
+    this.theta,
+    this.partialRotaryFactor, {
+    this.llama3Scaling,
+    this.freqFactors,
+  });
 
   final double theta;
 
@@ -58,6 +63,10 @@ final class RopeSpec {
 
   /// Optional Llama 3 frequency scaling applied to base inverse frequencies.
   final Llama3RopeScaling? llama3Scaling;
+
+  /// Optional per-pair frequency divisors (`inv_freq[j] /= freqFactors[j]`),
+  /// as llama.cpp stores in `rope_freqs.weight` for Llama 3.1 / 3.2 GGUFs.
+  final List<double>? freqFactors;
 }
 
 /// Older name of [TextModelConfig], from when LFM3 was the only family.
@@ -325,6 +334,7 @@ final class TextModelConfig {
         ? ropeParameters
         : json['rope_scaling'];
     Llama3RopeScaling? scaling;
+    List<double>? freqFactors;
     if (scalingRaw != null) {
       if (scalingRaw is! Map) {
         throw const FormatException('config.json: invalid rope_scaling');
@@ -353,11 +363,33 @@ final class TextModelConfig {
           highFreqFactor: high.toDouble(),
           originalMaxPositionEmbeddings: orig,
         );
+      } else if (ropeType == 'freq_factors') {
+        final rawFactors = scalingRaw['factors'];
+        if (rawFactors is! List || rawFactors.length != headDim ~/ 2) {
+          throw const FormatException(
+            'config.json: invalid rope freq_factors length',
+          );
+        }
+        final parsed = <double>[];
+        for (final entry in rawFactors) {
+          if (entry is! num || !entry.isFinite || entry <= 0) {
+            throw const FormatException(
+              'config.json: invalid rope freq_factors value',
+            );
+          }
+          parsed.add(entry.toDouble());
+        }
+        freqFactors = List.unmodifiable(parsed);
       } else if (ropeType != 'default') {
         throw FormatException('config.json: unsupported rope_type $ropeType');
       }
     }
-    final rope = RopeSpec(theta.toDouble(), 1, llama3Scaling: scaling);
+    final rope = RopeSpec(
+      theta.toDouble(),
+      1,
+      llama3Scaling: scaling,
+      freqFactors: freqFactors,
+    );
     final eos = json['eos_token_id'];
     return TextModelConfig._(
       architecture: ModelArchitecture.llama,

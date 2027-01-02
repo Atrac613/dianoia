@@ -35,11 +35,12 @@
 ///       lookup). --gpu runs from it as from the full model, at
 ///       2.5 GB instead of 5.4 GB for Q8.
 ///
-///   dianoia import-gguf --gguf=FILE --model=DIR --out=DIR
-///       Turns Liquid's QAD Q4_0 GGUF of LFM3 (for --weights=q4) or Qwen's
-///       Q8_0 GGUF of Qwen3 (for --weights=q8) of the model in DIR into a
-///       bundle (see lib/src/gguf.dart), and prints how far each imported
-///       tensor family is from DIR's weights.
+///   dianoia import-gguf --gguf=FILE [--model=DIR] --out=DIR [--weights=q4|q8]
+///       Turns a GGUF of LFM3, Qwen3 or Llama 3 into a bundle (see
+///       lib/src/gguf.dart). When --model is given, config.json and
+///       tokenizer.json come from DIR and imported weights are compared
+///       against DIR; when --model is omitted, config.json and
+///       tokenizer.json are synthesized directly from the GGUF's metadata.
 ///
 ///   dianoia import-hf --model=HF_DIR --out=DIR
 ///       Renames a Qwen3 checkpoint's tensors (merging its shards) into
@@ -792,7 +793,7 @@ Future<int> _importGguf(Map<String, String> flags) async {
   final sw = Stopwatch()..start();
   final comparison = importGguf(
     require('gguf'),
-    require('model'),
+    flags['model'],
     outDir,
     weights: weights,
   );
