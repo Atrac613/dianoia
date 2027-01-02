@@ -24,15 +24,21 @@ String _members(LocalModel model, LocalVisionModel vision) =>
     '${vision.controlVector} ${vision.setControlVector(null)}';
 
 void main() {
-  test('dianoia.dart exports speech synthesis', () {
+  test('dianoia.dart exports speech synthesis and local audio model', () {
     expect(AudioSynthesizer.load, isA<Function>());
+    expect(LocalAudioModel.load, isA<Function>());
+    expect(LocalAudioModel.isSupported, isA<bool>());
     expect(
       renderAudioTtsPrompt('Hello', variant: Lfm3SpeechVariant.audio),
       endsWith('<|audio_start|>'),
     );
     expect(encodeSpeechWav(Float32List(0)), hasLength(44));
-    expect(const AudioSynthesisCancelled(), isA<Exception>());
+    expect(const AudioRequestCancelled(), isA<Exception>());
+    expect(const AudioSynthesisCancelled(), isA<AudioRequestCancelled>());
     expect(AudioSynthesisResult.new, isA<Function>());
+    expect(AudioTranscriptionResult.new, isA<Function>());
+    expect(LiveTranscriptionUpdate.new, isA<Function>());
+    expect(AudioConversationReply.new, isA<Function>());
   });
   test('dianoia.dart exports sampling parameters', () {
     expect(SamplingParams.greedy.isGreedy, isTrue);

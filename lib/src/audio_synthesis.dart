@@ -65,8 +65,16 @@ String renderAudioTtsPrompt(
       '${variant.assistantOpen}<|audio_start|>';
 }
 
+/// Thrown when an audio operation (transcription, live transcription,
+/// speech synthesis or voice conversation) is cancelled.
+class AudioRequestCancelled implements Exception {
+  const AudioRequestCancelled();
+  @override
+  String toString() => 'Audio request cancelled';
+}
+
 /// Thrown by [AudioSynthesizer.synthesize] after [AudioSynthesizer.cancel].
-final class AudioSynthesisCancelled implements Exception {
+final class AudioSynthesisCancelled implements AudioRequestCancelled {
   const AudioSynthesisCancelled();
   @override
   String toString() => 'Audio synthesis cancelled';

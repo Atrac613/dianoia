@@ -24,16 +24,21 @@
 /// [AudioSynthesizer]'s speech Depthformer (with LiquidCodec kept on the CPU
 /// to overlap with language decoding). Use [ChatImage.encoded] or [ChatImage.fromFile]
 /// for PNG/JPEG input, or [ChatImage.rgb] for caller-decoded pixels.
-/// [AudioGgufSpec.lfm3AudioQ4] installs the paired audio model. Speak text with
-/// [AudioSynthesizer.load] and [AudioSynthesizer.synthesize], and save it with
-/// [encodeSpeechWav]. Transcription and voice conversation remain
-/// experimental under `package:dianoia/lab.dart` and in the example.
+/// [AudioGgufSpec.lfm3AudioQ4] and [OmniGgufSpec.lfm3OmniQ4] install speech
+/// models. Load a shared audio model with [LocalAudioModel.load] for
+/// single-clip transcription ([LocalAudioModel.transcribe]), streaming
+/// LiveASR ([LocalAudioModel.startLiveTranscription]), text-to-speech
+/// ([LocalAudioModel.synthesize]), and interleaved voice conversations
+/// ([LocalAudioModel.conversation]). For speech synthesis alone, use
+/// [AudioSynthesizer.load], and save PCM waveforms with [encodeSpeechWav].
 /// `package:dianoia/lab.dart` exposes the engine's internals.
 library;
 
+export 'src/audio_conversation.dart' show AudioConversationReply;
 export 'src/audio_gguf.dart' show Lfm3SpeechVariant;
 export 'src/audio_synthesis.dart'
     show
+        AudioRequestCancelled,
         AudioSynthesisCancelled,
         AudioSynthesisResult,
         AudioSynthesizer,
@@ -42,6 +47,13 @@ export 'src/audio_synthesis.dart'
 export 'src/calculator.dart';
 export 'src/chat_session.dart'
     show ChatSession, ChatTurn, ContextLengthExceeded;
+export 'src/local_audio_model.dart'
+    show
+        AudioTranscriptionResult,
+        LiveTranscriptionSession,
+        LiveTranscriptionUpdate,
+        LocalAudioModel,
+        VoiceConversationSession;
 export 'src/local_model.dart'
     hide LocalModelControlVector, LocalVisionModelControlVector;
 export 'src/model_store.dart';
