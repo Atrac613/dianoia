@@ -538,7 +538,9 @@ final class _Layer {
 
   // Attention layers.
   _Matrix? q, k, v, gate, o;
-  int qNorm = 0, kNorm = 0; // byte offsets in the small-tensor buffer
+  int qNorm = -1,
+      kNorm =
+          -1; // byte offsets in the small-tensor buffer, or -1 without QK-norm
   int keys = -1, values = -1; // buffer handles
   bool sliding = false;
 }
@@ -1263,8 +1265,12 @@ final class GpuForward {
                 ? matrix('${a}gate_proj', c.numHeads, h)
                 : null
             ..o = matrix('${a}o_proj', h, c.numHeads * hd)
-            ..qNorm = place(st.readF32('${a}q_norm.weight', [hd]))
-            ..kNorm = place(st.readF32('${a}k_norm.weight', [hd]))
+            ..qNorm = c.qkNorm
+                ? place(st.readF32('${a}q_norm.weight', [hd]))
+                : -1
+            ..kNorm = c.qkNorm
+                ? place(st.readF32('${a}k_norm.weight', [hd]))
+                : -1
             ..keys = _newBuffer(cacheFloats).handle
             ..values = _newBuffer(cacheFloats).handle
             ..sliding = c.layerTypes[i] == LayerType.slidingAttention;
@@ -1505,14 +1511,14 @@ final class GpuForward {
         xOffset,
         xStride,
         _small.handle,
-        w,
+        w >= 0 ? w : 0,
         _rope.handle,
         ropeOffset,
         4 * pair,
         heads,
         hd,
         n,
-        eps,
+        w >= 0 ? eps : -1.0,
       );
       dispatched++;
     }

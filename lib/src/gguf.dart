@@ -1,5 +1,5 @@
-/// Reading llama.cpp's GGUF files, and importing LFM3 and Qwen3 GGUFs
-/// into this engine's bundle layout.
+/// Reading llama.cpp's GGUF files, and importing LFM3, Qwen3 and Llama
+/// GGUFs into this engine's bundle layout.
 ///
 /// GGUF: magic `GGUF`, version, tensor and metadata counts, metadata as
 /// typed key-value pairs, tensor infos (name, dims with the fastest first,
@@ -434,9 +434,9 @@ CachedMatrix splitQ8_0(Uint8List blocks, int rows, int cols) {
 
 /// Writes an engine bundle for the GGUF checkpoint [ggufPath] into
 /// [outDir], with config.json and tokenizer.json from the Hugging Face
-/// directory [hfDir] (the same model's). Supports LFM3 and Qwen3, both
-/// tied and untied (`output.weight` -> `lm_head.weight`), across F32, F16,
-/// BF16, Q4_0, Q8_0, Q4_K, Q5_K and Q6_K tensors.
+/// directory [hfDir] (the same model's). Supports LFM3, Qwen3 and Llama,
+/// both tied and untied (`output.weight` -> `lm_head.weight`), across F32,
+/// F16, BF16, Q4_0, Q8_0, Q4_K, Q5_K and Q6_K tensors.
 ///
 /// When [weights] is omitted, GGUFs with 4-bit body tensors (`Q4_0` or
 /// `Q4_K`, such as Liquid's QAD Q4_0 or llama.cpp's Q4_K_M) write a Q4
@@ -464,6 +464,7 @@ List<String> importGguf(
     return switch (gguf.metadata['general.architecture']) {
       'lfm3' => _importLfm3(gguf, ggufPath, c, hfDir, outDir, weights),
       'qwen3' => _importQwen3(gguf, ggufPath, c, hfDir, outDir, weights),
+      'llama' => _importLlama(gguf, ggufPath, c, hfDir, outDir, weights),
       final other => throw StateError(
         '$ggufPath holds $other, which this importer does not read',
       ),
@@ -490,16 +491,54 @@ String _targetMatrixFormat(
   };
 }
 
+/// Maps a Hugging Face half-split Q/K row index [dstRow] to the interleaved
+/// row index that llama.cpp's GGUF converter writes for `llama` models.
+int _llamaUnpermuteRow(int dstRow, int headDim) {
+  final half = headDim >> 1;
+  final head = dstRow ~/ headDim;
+  final local = dstRow - head * headDim;
+  return head * headDim +
+      (local < half ? local << 1 : ((local - half) << 1) + 1);
+}
+
 /// Dequantizes [count] rows starting at [firstRow] of matrix [t] (with
 /// [cols] columns) into [out] starting at index 0, reading only the needed
-/// byte range from [gguf].
+/// byte range from [gguf]. When [rowMap] is set, destination row `r` reads
+/// GGUF row `rowMap(r)` (used to undo llama.cpp's Q/K RoPE row permutation).
 void _dequantizeMatrixRows(
   GgufFile gguf,
   GgufTensor t,
   int firstRow,
   int count,
   int cols,
+  Float32List out, {
+  int Function(int dstRow)? rowMap,
+}) {
+  if (rowMap != null) {
+    for (var r = 0; r < count; r++) {
+      _dequantizeContiguousRows(
+        gguf,
+        t,
+        rowMap(firstRow + r),
+        1,
+        cols,
+        out,
+        r * cols,
+      );
+    }
+    return;
+  }
+  _dequantizeContiguousRows(gguf, t, firstRow, count, cols, out, 0);
+}
+
+void _dequantizeContiguousRows(
+  GgufFile gguf,
+  GgufTensor t,
+  int firstRow,
+  int count,
+  int cols,
   Float32List out,
+  int outOffset,
 ) {
   final blocksPerRow = cols ~/ t.type.blockValues;
   final rowBytes = blocksPerRow * t.type.blockBytes;
@@ -510,13 +549,21 @@ void _dequantizeMatrixRows(
       final aligned = raw.offsetInBytes % 4 == 0
           ? raw
           : Uint8List.fromList(raw);
-      out.setRange(0, values, Float32List.sublistView(aligned));
+      out.setRange(
+        outOffset,
+        outOffset + values,
+        Float32List.sublistView(aligned),
+      );
     case GgufType.f16:
       for (var i = 0; i < values; i++) {
-        out[i] = halfToDouble(raw[2 * i] | raw[2 * i + 1] << 8);
+        out[outOffset + i] = halfToDouble(raw[2 * i] | raw[2 * i + 1] << 8);
       }
     case GgufType.bf16:
-      final words = Uint32List.view(out.buffer, out.offsetInBytes, values);
+      final words = Uint32List.view(
+        out.buffer,
+        out.offsetInBytes + outOffset * 4,
+        values,
+      );
       for (var i = 0; i < values; i++) {
         words[i] = (raw[2 * i] | raw[2 * i + 1] << 8) << 16;
       }
@@ -527,8 +574,8 @@ void _dequantizeMatrixRows(
         final d = halfToDouble(raw[at] | raw[at + 1] << 8);
         for (var k = 0; k < 16; k++) {
           final byte = raw[at + 2 + k];
-          out[32 * b + k] = d * ((byte & 15) - 8);
-          out[32 * b + k + 16] = d * ((byte >> 4) - 8);
+          out[outOffset + 32 * b + k] = d * ((byte & 15) - 8);
+          out[outOffset + 32 * b + k + 16] = d * ((byte >> 4) - 8);
         }
       }
     case GgufType.q8_0:
@@ -538,15 +585,15 @@ void _dequantizeMatrixRows(
         final at = 34 * b;
         final d = halfToDouble(raw[at] | raw[at + 1] << 8);
         for (var k = 0; k < 32; k++) {
-          out[32 * b + k] = d * q[at + 2 + k];
+          out[outOffset + 32 * b + k] = d * q[at + 2 + k];
         }
       }
     case GgufType.q4K:
-      dequantizeQ4K(raw, 0, count * blocksPerRow, out, 0);
+      dequantizeQ4K(raw, 0, count * blocksPerRow, out, outOffset);
     case GgufType.q5K:
-      dequantizeQ5K(raw, 0, count * blocksPerRow, out, 0);
+      dequantizeQ5K(raw, 0, count * blocksPerRow, out, outOffset);
     case GgufType.q6K:
-      dequantizeQ6K(raw, 0, count * blocksPerRow, out, 0);
+      dequantizeQ6K(raw, 0, count * blocksPerRow, out, outOffset);
   }
 }
 
@@ -558,17 +605,51 @@ CachedMatrix _convertGgufMatrix(
   GgufTensor t,
   int rows,
   int cols,
-  String format,
-) {
+  String format, {
+  int Function(int dstRow)? rowMap,
+}) {
   if (format == 'q4' &&
       t.type == GgufType.q4_0 &&
       t.bytes <= MappedFile.maxView) {
-    return splitQ4_0(gguf.bytes(t), rows, cols);
+    final raw = gguf.bytes(t);
+    if (rowMap == null) return splitQ4_0(raw, rows, cols);
+    final rowBlocks = cols ~/ 32;
+    final rowBytes = rowBlocks * 18;
+    final qs = Uint8List(rows * cols ~/ 2);
+    final scales = Uint8List(rows * cols ~/ 32 * 2);
+    for (var dst = 0; dst < rows; dst++) {
+      final srcBase = rowMap(dst) * rowBytes;
+      final dstBlockBase = dst * rowBlocks;
+      for (var b = 0; b < rowBlocks; b++) {
+        final sAt = srcBase + 18 * b;
+        final db = dstBlockBase + b;
+        scales[2 * db] = raw[sAt];
+        scales[2 * db + 1] = raw[sAt + 1];
+        qs.setRange(16 * db, 16 * db + 16, raw, sAt + 2);
+      }
+    }
+    return _RawMatrix('q4', rows, cols, qs, scales);
   }
   if (format == 'q8' &&
       t.type == GgufType.q8_0 &&
       t.bytes <= MappedFile.maxView) {
-    return splitQ8_0(gguf.bytes(t), rows, cols);
+    final raw = gguf.bytes(t);
+    if (rowMap == null) return splitQ8_0(raw, rows, cols);
+    final rowBlocks = cols ~/ 32;
+    final rowBytes = rowBlocks * 34;
+    final qs = Uint8List(rows * cols);
+    final scales = Float32List(rows * cols ~/ 32);
+    for (var dst = 0; dst < rows; dst++) {
+      final srcBase = rowMap(dst) * rowBytes;
+      final dstBlockBase = dst * rowBlocks;
+      for (var b = 0; b < rowBlocks; b++) {
+        final sAt = srcBase + 34 * b;
+        final db = dstBlockBase + b;
+        scales[db] = halfToDouble(raw[sAt] | raw[sAt + 1] << 8);
+        qs.setRange(32 * db, 32 * db + 32, raw, sAt + 2);
+      }
+    }
+    return _RawMatrix('q8', rows, cols, qs, scales.buffer.asUint8List());
   }
   final blocksPerRow = cols ~/ t.type.blockValues;
   final rowBytes = blocksPerRow * t.type.blockBytes;
@@ -577,15 +658,29 @@ CachedMatrix _convertGgufMatrix(
       ? NativeQ4Matrix.quantizeRows(
           rows,
           cols,
-          (first, count, out) =>
-              _dequantizeMatrixRows(gguf, t, first, count, cols, out),
+          (first, count, out) => _dequantizeMatrixRows(
+            gguf,
+            t,
+            first,
+            count,
+            cols,
+            out,
+            rowMap: rowMap,
+          ),
           chunk: chunk,
         )
       : NativeQ8Matrix.quantizeRows(
           rows,
           cols,
-          (first, count, out) =>
-              _dequantizeMatrixRows(gguf, t, first, count, cols, out),
+          (first, count, out) => _dequantizeMatrixRows(
+            gguf,
+            t,
+            first,
+            count,
+            cols,
+            out,
+            rowMap: rowMap,
+          ),
           chunk: chunk,
         );
 }
@@ -597,16 +692,17 @@ Float32List _importedSample(
   GgufTensor t,
   int comparedRows,
   int cols,
-  String format,
-) {
-  if (format == 'q4' && t.type == GgufType.q4_0) {
+  String format, {
+  int Function(int dstRow)? rowMap,
+}) {
+  if (rowMap == null && format == 'q4' && t.type == GgufType.q4_0) {
     final rowBytes = cols ~/ 32 * 18;
     return dequantizeQ4_0(
       gguf.bytesRange(t, 0, comparedRows * rowBytes),
       comparedRows * cols,
     );
   }
-  if (format == 'q8' && t.type == GgufType.q8_0) {
+  if (rowMap == null && format == 'q8' && t.type == GgufType.q8_0) {
     final rowBytes = cols ~/ 32 * 34;
     return _dequantizeQ8(
       splitQ8_0(
@@ -617,7 +713,11 @@ Float32List _importedSample(
     );
   }
   final raw = Float32List(comparedRows * cols);
-  _dequantizeMatrixRows(gguf, t, 0, comparedRows, cols, raw);
+  _dequantizeMatrixRows(gguf, t, 0, comparedRows, cols, raw, rowMap: rowMap);
+  if ((format == 'q4' && t.type == GgufType.q4_0) ||
+      (format == 'q8' && t.type == GgufType.q8_0)) {
+    return raw;
+  }
   if (format == 'q8') {
     final q = NativeQ8Matrix.quantize(raw, comparedRows, cols);
     try {
@@ -895,6 +995,148 @@ List<String> _importQwen3(
     // the whole table would take gigabytes as floats.
     final compared = keepQ8 ? math.min(rows, _comparedEmbedRows) : rows;
     imported[qwen] = () => _importedSample(gguf, t, compared, cols, format);
+  }
+
+  Directory(outDir).createSync(recursive: true);
+  for (final name in [
+    'config.json',
+    'tokenizer.json',
+    'generation_config.json',
+  ]) {
+    final file = File('$hfDir/$name');
+    if (file.existsSync() || name != 'generation_config.json') {
+      file.copySync('$outDir/$name');
+    }
+  }
+  writeSafetensorsF32('$outDir/model.safetensors', small);
+  Q8Cache.writeEach(
+    '$outDir/${quantizedCacheName(c, bundleWeights)}',
+    Q8Cache.keyFor(outDir, weights: bundleWeights.name),
+    shapes,
+    (name) => produce[name]!(),
+    done: (m) {
+      if (m is NativeMatrix) m.free();
+    },
+  );
+  return _compare(hfDir, c, imported);
+}
+
+List<String> _importLlama(
+  GgufFile gguf,
+  String ggufPath,
+  TextModelConfig c,
+  String hfDir,
+  String outDir,
+  WeightFormat? requestedWeights,
+) {
+  final h = c.hiddenSize, f = c.intermediateSize, hd = c.headDim;
+  final keyLen = gguf.metadata['llama.attention.key_length'];
+  final ropeDim = gguf.metadata['llama.rope.dimension_count'];
+  if (c.architecture != ModelArchitecture.llama ||
+      gguf.metadata['llama.block_count'] != c.numLayers ||
+      gguf.metadata['llama.embedding_length'] != h ||
+      gguf.metadata['llama.attention.head_count'] != c.numHeads ||
+      gguf.metadata['llama.attention.head_count_kv'] != c.numKvHeads ||
+      (keyLen != null && keyLen != hd) ||
+      (ropeDim != null && ropeDim != hd) ||
+      !_near(gguf.metadata['llama.rope.freq_base'], c.fullRope.theta) ||
+      !_near(
+        gguf.metadata['llama.attention.layer_norm_rms_epsilon'],
+        c.normEps,
+      )) {
+    throw StateError('$ggufPath is not this Llama model');
+  }
+  if (c.tieWordEmbeddings && gguf.tensors.containsKey('output.weight')) {
+    throw StateError('$ggufPath has an untied output head');
+  }
+
+  final small = <String, (List<int>, Float32List)>{};
+  final pending =
+      <(String, String, GgufTensor, int, int, bool, int Function(int)?)>[];
+  final imported = <String, Float32List Function()>{};
+
+  void vector(String ggufName, String hf, List<int> shape) {
+    final values = gguf.readFloats(
+      gguf.tensorAny(ggufName, shape.reversed.toList()),
+    );
+    small[llamaTensorName(hf)] = (shape, values);
+    imported[hf] = () => values;
+  }
+
+  void matrix(
+    String ggufName,
+    String hf,
+    int rows,
+    int cols, {
+    bool keepQ8 = false,
+    int Function(int)? rowMap,
+  }) {
+    final t = gguf.tensorAny(ggufName, [cols, rows]);
+    _checkMatrixLayout(t, cols);
+    final engine = llamaTensorName(hf);
+    final cacheName = engine == _embedName || engine == _lmHeadName
+        ? engine
+        : engine.substring(0, engine.length - '.weight'.length);
+    pending.add((cacheName, hf, t, rows, cols, keepQ8, rowMap));
+  }
+
+  int unpermuteQk(int dstRow) => _llamaUnpermuteRow(dstRow, hd);
+
+  for (var i = 0; i < c.numLayers; i++) {
+    final g = 'blk.$i.';
+    final p = 'model.layers.$i.';
+    vector('${g}attn_norm.weight', '${p}input_layernorm.weight', [h]);
+    vector('${g}ffn_norm.weight', '${p}post_attention_layernorm.weight', [h]);
+    matrix(
+      '${g}attn_q.weight',
+      '${p}self_attn.q_proj.weight',
+      c.numHeads * hd,
+      h,
+      rowMap: unpermuteQk,
+    );
+    matrix(
+      '${g}attn_k.weight',
+      '${p}self_attn.k_proj.weight',
+      c.kvDim,
+      h,
+      rowMap: unpermuteQk,
+    );
+    for (final (ggufName, hf, rows, cols) in [
+      ('attn_v', 'self_attn.v_proj', c.kvDim, h),
+      ('attn_output', 'self_attn.o_proj', h, c.numHeads * hd),
+      ('ffn_gate', 'mlp.gate_proj', f, h),
+      ('ffn_up', 'mlp.up_proj', f, h),
+      ('ffn_down', 'mlp.down_proj', h, f),
+    ]) {
+      matrix('$g$ggufName.weight', '$p$hf.weight', rows, cols);
+    }
+  }
+  vector('output_norm.weight', 'model.norm.weight', [h]);
+  matrix('token_embd.weight', _embedName, c.vocabSize, h, keepQ8: true);
+  if (!c.tieWordEmbeddings) {
+    matrix('output.weight', _lmHeadName, c.vocabSize, h, keepQ8: true);
+  }
+
+  final has4BitBody = pending.any(
+    (p) => !p.$6 && (p.$3.type == GgufType.q4_0 || p.$3.type == GgufType.q4K),
+  );
+  final bundleWeights =
+      requestedWeights ?? (has4BitBody ? WeightFormat.q4 : WeightFormat.q8);
+  final shapes = <(String, String, int, int)>[];
+  final produce = <String, CachedMatrix Function()>{};
+  for (final (cacheName, hf, t, rows, cols, keepQ8, rowMap) in pending) {
+    final format = _targetMatrixFormat(
+      t.type,
+      bundleWeights: bundleWeights,
+      explicitWeights: requestedWeights != null,
+      keepQ8: keepQ8,
+    );
+    shapes.add((cacheName, format, rows, cols));
+    produce[cacheName] = () =>
+        _convertGgufMatrix(gguf, t, rows, cols, format, rowMap: rowMap);
+    final compared = keepQ8 ? math.min(rows, _comparedEmbedRows) : rows;
+    imported[hf] = () =>
+        _importedSample(gguf, t, compared, cols, format, rowMap: rowMap);
   }
 
   Directory(outDir).createSync(recursive: true);

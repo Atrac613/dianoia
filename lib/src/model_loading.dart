@@ -33,7 +33,7 @@ void ensureNativeKernels(int threads) {
 /// ([halfCache] false: Vulkan), 4,096 tokens would take 940 MB, so it gets
 /// 2,048 there, as LFM3 does everywhere.
 int defaultContextLength(TextModelConfig config, {bool halfCache = true}) =>
-    config.architecture == ModelArchitecture.qwen3 && halfCache ? 4096 : 2048;
+    config.architecture != ModelArchitecture.lfm3 && halfCache ? 4096 : 2048;
 
 /// Opens the language bundle in [dir], holding [weights] (see
 /// [bundleWeights]), on [backend], with [contextLength] tokens or the

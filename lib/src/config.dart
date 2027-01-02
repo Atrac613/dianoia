@@ -13,32 +13,51 @@ import 'dart:io';
 enum LayerType { conv, fullAttention, slidingAttention }
 
 /// The checkpoint families the engine reads.
-enum ModelArchitecture { lfm3, qwen3 }
+enum ModelArchitecture { lfm3, qwen3, llama }
 
 /// How the KV cache stores keys and values. Attention reads every cached
 /// row for each token, so deep into a conversation a token reads more of
-/// the cache than of the weights where every layer is attention (Qwen3).
+/// the cache than of the weights where every layer is attention (Qwen3,
+/// Llama).
 enum KvCacheFormat {
   /// float32, as the lab computes: LFM3's default, whose cache is small.
   f32,
 
   /// IEEE half precision, rounded to nearest even as rows are written and
   /// widened to float32 as they are read: half the memory and the bytes
-  /// read. Qwen3's default.
+  /// read. Qwen3's and Llama's default.
   f16;
 
   /// The default for [config]'s family.
   static KvCacheFormat defaultFor(TextModelConfig config) =>
-      config.architecture == ModelArchitecture.qwen3 ? f16 : f32;
+      config.architecture != ModelArchitecture.lfm3 ? f16 : f32;
+}
+
+/// Llama 3.1 / 3.2 smooth RoPE frequency scaling (`rope_type: "llama3"`).
+final class Llama3RopeScaling {
+  const Llama3RopeScaling({
+    required this.factor,
+    required this.lowFreqFactor,
+    required this.highFreqFactor,
+    required this.originalMaxPositionEmbeddings,
+  });
+
+  final double factor;
+  final double lowFreqFactor;
+  final double highFreqFactor;
+  final int originalMaxPositionEmbeddings;
 }
 
 final class RopeSpec {
-  const RopeSpec(this.theta, this.partialRotaryFactor);
+  const RopeSpec(this.theta, this.partialRotaryFactor, {this.llama3Scaling});
 
   final double theta;
 
   /// Fraction of head_dim whose pairs rotate; the rest get zero frequency.
   final double partialRotaryFactor;
+
+  /// Optional Llama 3 frequency scaling applied to base inverse frequencies.
+  final Llama3RopeScaling? llama3Scaling;
 }
 
 /// Older name of [TextModelConfig], from when LFM3 was the only family.
@@ -61,6 +80,7 @@ final class TextModelConfig {
     required this.slidingRope,
     required this.sandwichNorm,
     required this.attentionOutputGate,
+    required this.qkNorm,
     required this.tieWordEmbeddings,
     required this.eosTokenIds,
   });
@@ -119,6 +139,7 @@ final class TextModelConfig {
     slidingRope: slidingRope,
     sandwichNorm: sandwichNorm,
     attentionOutputGate: attentionOutputGate,
+    qkNorm: qkNorm,
     tieWordEmbeddings: tieWordEmbeddings,
     eosTokenIds: List.unmodifiable([...eosTokenIds, ...extra]),
   );
@@ -139,6 +160,8 @@ final class TextModelConfig {
         break;
       case 'qwen3':
         return _qwen3(json, field);
+      case 'llama':
+        return _llama(json, field);
       case final type:
         throw FormatException('config.json: unsupported model_type $type');
     }
@@ -190,6 +213,7 @@ final class TextModelConfig {
       slidingRope: ropeFor('sliding_attention'),
       sandwichNorm: field<bool>('use_sandwich_norm'),
       attentionOutputGate: true,
+      qkNorm: true,
       tieWordEmbeddings: field<bool>('tie_word_embeddings'),
       eosTokenIds: List.unmodifiable(_eosIds(eos)),
     );
@@ -247,6 +271,115 @@ final class TextModelConfig {
       slidingRope: rope,
       sandwichNorm: false,
       attentionOutputGate: false,
+      qkNorm: true,
+      tieWordEmbeddings: tied,
+      eosTokenIds: List.unmodifiable(_eosIds(eos)),
+    );
+  }
+
+  /// Llama 3 / 3.1 / 3.2 dense: every layer ungated full attention without
+  /// QK-norm or sandwich norms, optional Llama 3 RoPE frequency scaling.
+  static TextModelConfig _llama(
+    Map<String, Object?> json,
+    T Function<T>(String key) field,
+  ) {
+    if (json['attention_bias'] == true || json['mlp_bias'] == true) {
+      throw const FormatException(
+        'config.json: attention_bias and mlp_bias are not supported',
+      );
+    }
+    if (json['hidden_act'] case final act? when act != 'silu') {
+      throw FormatException('config.json: unsupported hidden_act $act');
+    }
+    final hiddenSize = field<int>('hidden_size');
+    final numHeads = field<int>('num_attention_heads');
+    final numKvHeads = json['num_key_value_heads'] is int
+        ? json['num_key_value_heads'] as int
+        : numHeads;
+    final int headDim;
+    if (json['head_dim'] case final int hd) {
+      headDim = hd;
+    } else {
+      if (hiddenSize % numHeads != 0) {
+        throw const FormatException(
+          'config.json: hidden_size is not divisible by num_attention_heads',
+        );
+      }
+      headDim = hiddenSize ~/ numHeads;
+    }
+    final tied = switch (json['tie_word_embeddings']) {
+      final bool b => b,
+      null => false,
+      final other => throw FormatException(
+        'config.json: tie_word_embeddings is $other, expected bool',
+      ),
+    };
+    final ropeParameters = json['rope_parameters'];
+    final theta = ropeParameters is Map
+        ? ropeParameters['rope_theta']
+        : json['rope_theta'];
+    if (theta is! num) {
+      throw const FormatException('config.json: rope_theta is missing');
+    }
+    final scalingRaw = ropeParameters is Map
+        ? ropeParameters
+        : json['rope_scaling'];
+    Llama3RopeScaling? scaling;
+    if (scalingRaw != null) {
+      if (scalingRaw is! Map) {
+        throw const FormatException('config.json: invalid rope_scaling');
+      }
+      final ropeType =
+          scalingRaw['rope_type'] ?? scalingRaw['type'] ?? 'default';
+      if (ropeType == 'llama3') {
+        final factor = scalingRaw['factor'];
+        final low = scalingRaw['low_freq_factor'];
+        final high = scalingRaw['high_freq_factor'];
+        final orig = scalingRaw['original_max_position_embeddings'];
+        if (factor is! num ||
+            low is! num ||
+            high is! num ||
+            orig is! int ||
+            factor <= 0 ||
+            high <= low ||
+            orig <= 0) {
+          throw const FormatException(
+            'config.json: invalid llama3 rope_scaling parameters',
+          );
+        }
+        scaling = Llama3RopeScaling(
+          factor: factor.toDouble(),
+          lowFreqFactor: low.toDouble(),
+          highFreqFactor: high.toDouble(),
+          originalMaxPositionEmbeddings: orig,
+        );
+      } else if (ropeType != 'default') {
+        throw FormatException('config.json: unsupported rope_type $ropeType');
+      }
+    }
+    final rope = RopeSpec(theta.toDouble(), 1, llama3Scaling: scaling);
+    final eos = json['eos_token_id'];
+    return TextModelConfig._(
+      architecture: ModelArchitecture.llama,
+      hiddenSize: hiddenSize,
+      intermediateSize: field<int>('intermediate_size'),
+      numHeads: numHeads,
+      numKvHeads: numKvHeads,
+      headDim: headDim,
+      vocabSize: field<int>('vocab_size'),
+      convKernel: 0,
+      slidingWindow: 0,
+      normEps: field<num>('rms_norm_eps').toDouble(),
+      layerTypes: List.filled(
+        field<int>('num_hidden_layers'),
+        LayerType.fullAttention,
+        growable: false,
+      ),
+      fullRope: rope,
+      slidingRope: rope,
+      sandwichNorm: false,
+      attentionOutputGate: false,
+      qkNorm: false,
       tieWordEmbeddings: tied,
       eosTokenIds: List.unmodifiable(_eosIds(eos)),
     );
@@ -270,6 +403,9 @@ final class TextModelConfig {
   /// Whether attention layers scale each head's output by
   /// sigmoid(gate_proj(x)) before o_proj.
   final bool attentionOutputGate;
+
+  /// Whether attention layers apply per-head RMSNorm to Q and K before RoPE.
+  final bool qkNorm;
 
   /// Whether the LM head shares weights with `model.embed_tokens.weight`.
   /// When false, the LM head is stored separately under `lm_head.weight`.

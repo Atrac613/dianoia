@@ -21,6 +21,15 @@ void main() {
   const uint pair = p.hd / 2;
   const uint base = gl_WorkGroupID.y * p.x_stride + gl_WorkGroupID.x * p.hd;
   const uint table = gl_WorkGroupID.y * p.rope_stride;
+  if (p.eps < 0.0) {
+    for (uint j = tid; j < pair; j += gl_WorkGroupSize.x) {
+      const float x1 = p.x.v[base + j], x2 = p.x.v[base + j + pair];
+      const float c = p.rope.v[table + j], s = p.rope.v[table + pair + j];
+      p.x.v[base + j] = x1 * c - x2 * s;
+      p.x.v[base + j + pair] = x2 * c + x1 * s;
+    }
+    return;
+  }
   float sq = 0.0;
   for (uint j = tid; j < pair; j += gl_WorkGroupSize.x) {
     const float x1 = p.x.v[base + j], x2 = p.x.v[base + j + pair];

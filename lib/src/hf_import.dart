@@ -48,6 +48,30 @@ String qwen3TensorName(String name) {
   return 'model.layers.${layer[1]}.$rest';
 }
 
+/// The engine's name for the Llama tensor [name].
+String llamaTensorName(String name) {
+  if (name == 'model.norm.weight') return 'model.embedding_norm.weight';
+  if (name == 'model.embed_tokens.weight' || name == 'lm_head.weight') {
+    return name;
+  }
+  final layer = RegExp(r'^model\.layers\.(\d+)\.(.+)$').firstMatch(name);
+  if (layer == null) {
+    throw FormatException('unexpected Llama tensor $name');
+  }
+  final rest = switch (layer[2]!) {
+    'input_layernorm.weight' => 'operator_norm.weight',
+    'post_attention_layernorm.weight' => 'ffn_norm.weight',
+    'mlp.gate_proj.weight' => 'feed_forward.w1.weight',
+    'mlp.up_proj.weight' => 'feed_forward.w3.weight',
+    'mlp.down_proj.weight' => 'feed_forward.w2.weight',
+    final attention
+        when RegExp(r'^self_attn\.[qkvo]_proj\.weight$').hasMatch(attention) =>
+      attention,
+    _ => throw FormatException('unexpected Llama tensor $name'),
+  };
+  return 'model.layers.${layer[1]}.$rest';
+}
+
 /// Files copied unchanged when they exist.
 const _sideFiles = [
   'config.json',
@@ -63,6 +87,7 @@ void importHfCheckpoint(String hfDir, String outDir) {
   final config = TextModelConfig.load(hfDir);
   final rename = switch (config.architecture) {
     ModelArchitecture.qwen3 => qwen3TensorName,
+    ModelArchitecture.llama => llamaTensorName,
     ModelArchitecture.lfm3 => throw ArgumentError.value(
       hfDir,
       'hfDir',

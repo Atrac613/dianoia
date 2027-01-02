@@ -152,7 +152,7 @@ void main() {
     }
 
     test('an unknown model_type is rejected', () {
-      final json = _qwen3Config()..['model_type'] = 'llama';
+      final json = _qwen3Config()..['model_type'] = 'gemma2';
       expect(
         () => TextModelConfig.fromJson(json),
         throwsA(isA<FormatException>()),

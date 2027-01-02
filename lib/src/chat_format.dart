@@ -8,6 +8,7 @@ library;
 
 import 'chat_template.dart';
 import 'config.dart';
+import 'llama3_chat_format.dart';
 import 'qwen3_chat_format.dart';
 import 'tool_calls.dart';
 
@@ -51,4 +52,5 @@ ChatFormat chatFormatFor(TextModelConfig config) =>
     switch (config.architecture) {
       ModelArchitecture.lfm3 => const Lfm3ChatFormat(),
       ModelArchitecture.qwen3 => const Qwen3ChatFormat(),
+      ModelArchitecture.llama => const Llama3ChatFormat(),
     };

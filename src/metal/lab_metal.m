@@ -625,9 +625,13 @@ kernel void head_norm_rope(device float* x [[buffer(0)]],
   device float* xh = x + (ulong)group.y * p.x_stride + (ulong)group.x * p.hd;
   device const float* table = rope + (ulong)group.y * p.rope_stride;
   const float x1 = xh[j], x2 = xh[j + pair];
-  const float sum = group_sum(x1 * x1 + x2 * x2, scratch, simd, lane, (size.x + 31) / 32);
-  const float r = 1.0f / sqrt(sum / p.hd + p.eps);
-  const float n1 = w[j] * (x1 * r), n2 = w[j + pair] * (x2 * r);
+  float n1 = x1, n2 = x2;
+  if (p.eps >= 0.0f) {
+    const float sum = group_sum(x1 * x1 + x2 * x2, scratch, simd, lane, (size.x + 31) / 32);
+    const float r = 1.0f / sqrt(sum / p.hd + p.eps);
+    n1 = w[j] * (x1 * r);
+    n2 = w[j + pair] * (x2 * r);
+  }
   const float c = table[j], s = table[pair + j];
   xh[j] = n1 * c - n2 * s;
   xh[j + pair] = n2 * c + n1 * s;

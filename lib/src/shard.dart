@@ -82,7 +82,7 @@ final class _AttentionShard {
 
   /// Per-head output gate rows, or null where heads are not gated.
   final Linear? gate;
-  final Float32List qNorm, kNorm;
+  final Float32List? qNorm, kNorm;
 
   /// [maxSeq, (kv1 - kv0) * headDim]: Float32List, or Uint16List half bit
   /// patterns (KvCacheFormat.f16).
@@ -296,8 +296,8 @@ final class LayerShard {
                   colEnd: h1 * hd,
                 ),
               ),
-              qNorm: st.readF32('${a}q_norm.weight', [hd]),
-              kNorm: st.readF32('${a}k_norm.weight', [hd]),
+              qNorm: c.qkNorm ? st.readF32('${a}q_norm.weight', [hd]) : null,
+              kNorm: c.qkNorm ? st.readF32('${a}k_norm.weight', [hd]) : null,
               keys: cacheRows(maxSeq * (kv1 - kv0) * hd),
               values: cacheRows(maxSeq * (kv1 - kv0) * hd),
               sliding: type == LayerType.slidingAttention,
@@ -559,12 +559,16 @@ final class LayerShard {
       rope.setPosition(pos);
       for (var head = 0; head < heads; head++) {
         final o = t * qDim + head * hd;
-        rmsNorm(_q, att.qNorm, _q, o, o, hd, c.normEps);
+        if (att.qNorm case final qNorm?) {
+          rmsNorm(_q, qNorm, _q, o, o, hd, c.normEps);
+        }
         rope.apply(_q, o);
       }
       for (var head = 0; head < att.kv1 - att.kv0; head++) {
         final o = t * kvDim + head * hd;
-        rmsNorm(_k, att.kNorm, _k, o, o, hd, c.normEps);
+        if (att.kNorm case final kNorm?) {
+          rmsNorm(_k, kNorm, _k, o, o, hd, c.normEps);
+        }
         rope.apply(_k, o);
       }
       if (keys is Float32List && values is Float32List) {

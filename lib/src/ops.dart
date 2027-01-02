@@ -46,6 +46,22 @@ final class Rope {
       f[0] = math.pow(spec.theta, f[0]).toDouble();
       invFreq[j] = 1.0 / f[0];
     }
+    if (spec.llama3Scaling case final s?) {
+      final lowWavelen = s.originalMaxPositionEmbeddings / s.lowFreqFactor;
+      final highWavelen = s.originalMaxPositionEmbeddings / s.highFreqFactor;
+      for (var j = 0; j < pairs; j++) {
+        final freq = invFreq[j];
+        final wavelen = 2 * math.pi / freq;
+        if (wavelen > lowWavelen) {
+          invFreq[j] = freq / s.factor;
+        } else if (wavelen >= highWavelen) {
+          final smooth =
+              (s.originalMaxPositionEmbeddings / wavelen - s.lowFreqFactor) /
+              (s.highFreqFactor - s.lowFreqFactor);
+          invFreq[j] = (1 - smooth) * freq / s.factor + smooth * freq;
+        }
+      }
+    }
     // Pairs past `pairs` keep frequency zero: they pass through unrotated.
   }
 
