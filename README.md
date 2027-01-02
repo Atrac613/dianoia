@@ -6,11 +6,12 @@ On-device text, tool calling, image chat and audio in Dart.
 dianoia runs **LFM3-1.7B** for text and tools, **LFM3-VL-2B** for image
 conversations, and **LFM3-Audio-2B Q4_0** for transcription, speech synthesis
 and English voice conversation. **Qwen3**, **Qwen2 / Qwen2.5** (with Q/K/V
-biases) and **Llama 3 / 3.1 / 3.2** (including Llama 3 RoPE scaling and
-`rope_freqs.weight`) dense checkpoints — tied or untied — run for text and
-tool calling from Hugging Face checkpoints or standalone single-file GGUFs
-(`Q4_0`, `Q5_0`, `Q8_0`, `Q4_K_M`, `Q5_K_M`, `Q6_K`, `F16`, `BF16`, `F32`;
-[Qwen3 support](docs/qwen3_support.md)).
+biases), **Llama 3 / 3.1 / 3.2** (including Llama 3 RoPE scaling and
+`rope_freqs.weight`) and **Gemma 3** (hybrid 5:1 sliding/full attention, dual
+RoPE, sandwich norms, GeGLU and SentencePiece BPE) dense checkpoints — tied or
+untied — run for text and tool calling from Hugging Face checkpoints or
+standalone single-file GGUFs (`Q4_0`, `Q5_0`, `Q8_0`, `Q4_K_M`, `Q5_K_M`,
+`Q6_K`, `F16`, `BF16`, `F32`; [Qwen3 support](docs/qwen3_support.md)).
 
 Dart owns the tokenizer, chat template, graph and conversation state. Native
 code provides quantized CPU kernels and the Metal/Vulkan language backend.
@@ -19,10 +20,11 @@ on the first image and [cached in writable bundles](docs/vision_chat_api.md))
 for LFM3-VL, the mmproj's Q4 for LFM3-Omni. When the language model runs on
 the GPU, the vision encoder's patchifier, embedding norm, 2D spatial
 convolution, attention and feed-forward layers run on the GPU with the
-residual stream resident across layers, `Lfm3AudioEncoder` runs its 17-layer
-backbone on the GPU in one command buffer, and `AudioSynthesizer` runs the
-speech Depthformer on the GPU while overlapping CPU LiquidCodec decoding
-with the language model; otherwise they run in the native CPU kernels.
+residual stream resident across layers, `Lfm3AudioEncoder` runs its 3-stage
+Conv2d downsampling stem, `pre_encode.out` and 17-layer backbone on the GPU
+in one command buffer, and `AudioSynthesizer` runs the speech Depthformer on
+the GPU while overlapping CPU LiquidCodec decoding with the language model;
+otherwise they run in the native CPU kernels.
 
 `package:dianoia/dianoia.dart` is the app API and may change before 1.0.
 `package:dianoia/lab.dart` exposes internals without a stability promise.
@@ -37,11 +39,11 @@ text-to-speech, and `encodeSpeechWav` exports mono 24 kHz PCM as WAV. Audio
 model installation is available through `ModelStore`. See
 [audio implementation notes](docs/lfm3_audio_support.md) and the
 [LFM3-Omni-2B Q4_0 research path](docs/lfm3_omni_support.md) (which also
-covers photo-plus-voice questions and video research tools). GGUF import
-covers LFM3, Qwen3, Qwen2 / Qwen2.5 and Llama 3 / 3.1 / 3.2 (tied and untied
-LM heads, across `Q4_0`, `Q5_0`, `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`, `F16`, `BF16`
-and `F32`), including standalone single-file import without a Hugging Face
-directory for Qwen3, Qwen2.5 and Llama 3.
+covers photo-plus-voice questions and video research tools). GGUF import covers LFM3, Qwen3, Qwen2 / Qwen2.5, Llama 3 / 3.1 / 3.2 and
+Gemma 3 (tied and untied LM heads, across `Q4_0`, `Q5_0`, `Q8_0`, `Q4_K`,
+`Q5_K`, `Q6_K`, `F16`, `BF16` and `F32`), including standalone single-file
+import without a Hugging Face directory for Qwen3, Qwen2.5, Llama 3 and
+Gemma 3.
 
 ## Try the Flutter example
 
@@ -506,11 +508,12 @@ dart run dianoia import-gguf --gguf=LFM3-1.7B-QAD-Q4_0.gguf \
   --model=path/to/LFM3-1.7B --out=path/to/LFM3-1.7B-QAD-Q4
 ```
 
-Qwen3, Qwen2.5 and Llama 3 / 3.1 / 3.2 GGUFs (`Q8_0`, `Q4_K_M`, `Q5_K_M`,
-`Q6_K`, `Q5_0`, `Q4_0`, `F16`, `BF16`, `F32`, tied or untied) import straight
-from a single `.gguf` file without `--model` (synthesizing `config.json` and
-`tokenizer.json` from the GGUF metadata), or with `--model=HF_DIR` to use the
-Hugging Face metadata and compare imported weights. Pass `--weights=q4` or
+Qwen3, Qwen2.5, Llama 3 / 3.1 / 3.2 and Gemma 3 GGUFs (`Q8_0`, `Q4_K_M`,
+`Q5_K_M`, `Q6_K`, `Q5_0`, `Q4_0`, `F16`, `BF16`, `F32`, tied or untied) import
+straight from a single `.gguf` file without `--model` (synthesizing
+`config.json` and `tokenizer.json` from the GGUF metadata, including
+SentencePiece BPE for Gemma 3), or with `--model=HF_DIR` to use the Hugging
+Face metadata and compare imported weights. Pass `--weights=q4` or
 `--weights=q8` to override the auto-detected cache format:
 
 ```bash
@@ -520,6 +523,8 @@ dart run dianoia import-gguf --gguf=qwen2.5-0.5b-instruct-q4_k_m.gguf \
   --out=build/qwen25-q4
 dart run dianoia import-gguf --gguf=Llama-3.2-1B-Instruct-Q4_K_M.gguf \
   --out=build/llama32-q4
+dart run dianoia import-gguf --gguf=google_gemma-3-1b-it-Q4_K_M.gguf \
+  --out=build/gemma3-1b
 ```
 
 The BF16 checkpoint itself can also be renamed into the engine's layout,

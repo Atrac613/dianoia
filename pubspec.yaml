@@ -1,6 +1,6 @@
 name: dianoia
-description: On-device LLM inference in Dart with native CPU and Metal/Vulkan GPU kernels. Runs LFM3, Qwen3, Qwen2.5 and Llama 3 for chat and tools, plus LFM3 vision and audio.
-version: 0.10.0
+description: On-device LLM inference in Dart with native CPU and Metal/Vulkan GPU kernels. Runs LFM3, Qwen3, Qwen2.5, Llama 3 and Gemma 3 for chat and tools, plus vision and audio.
+version: 0.11.0
 homepage: https://github.com/Atrac613/dianoia
 repository: https://github.com/Atrac613/dianoia
 issue_tracker: https://github.com/Atrac613/dianoia/issues

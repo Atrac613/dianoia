@@ -1,3 +1,33 @@
+## 0.11.0
+
+- Add **Gemma 3** dense text model family support (`ModelArchitecture.gemma3`,
+  `model_type: "gemma3_text"` / `"gemma3"`, GGUF `general.architecture:
+  "gemma3"`): 5:1 hybrid sliding-window / full attention with separate local
+  (`10,000`) and global (`1,000,000`) RoPE bases, QK-norm, sandwich norms,
+  `sqrt(hidden_size)` embedding scaling (`TextModelConfig.embeddingScale`),
+  PyTorch-compatible `gelu_pytorch_tanh` **GeGLU** kernels on CPU, Metal and
+  Vulkan (`geglu.comp` / `lab_gpu_enc_geglu`), `Gemma3ChatFormat`
+  (`<bos><start_of_turn>user\n...<end_of_turn>\n<start_of_turn>model\n`),
+  `gemma3TensorName`, and standalone single-file GGUF import (`_importGemma3`).
+- Add **SentencePiece BPE** tokenizer support (`tokenizer.ggml.model: "llama"`,
+  score-driven `O(L log L)` merges via binary heap + doubly-linked list,
+  `▁` space mapping, `add_space_prefix`, `<0x00>`..`<0xFF>` UTF-8 byte
+  fallback, and prefix-trie added-token matching in `BpeTokenizer`), plus
+  `GgufFile.floatArray` and SentencePiece `ggufTokenizerJson` synthesis.
+  Verified end-to-end on real standalone `google_gemma-3-1b-it-Q4_K_M.gguf`
+  (zero HF side files): imports in 4.0 s, loads in 0.3 s, Metal GPU ~146–153
+  tok/s decode on English, Japanese and 128-token generation, matching CPU.
+- Run `Lfm3AudioEncoder`'s 3-stage Conv2d downsampling stem and
+  `pre_encode.out` projection on Metal and Vulkan GPU (`audio_conv2d` and
+  `audio_bias_silu` kernels reusing tiled `gemm_f32` for 1x1 pointwise
+  convolutions), fusing downsampling + all 17 encoder layers + `post_ln` into
+  **one GPU command buffer** (`GpuLinear.tryAudioEncode` / `startAudioEncode` /
+  `tryAudioDownsample`) with temporary scratch release for large clips, and add
+  a threaded C `lab_audio_pointwise` fallback for Android and Windows CPUs. On
+  an M2 Max with `LFM3-Omni-2B-Q4`, 30 s audio encoding drops from 84.6 ms to
+  **39.5 ms** (2.14x faster vs 0.8.0, 9.6x vs 0.7.x, 759x real-time, relative
+  L2 `2.71e-6` vs CPU) and 5 s clips drop from 19.1 ms to **9.4 ms** (2.03x).
+
 ## 0.10.0
 
 - Promote on-device audio inference (single-clip ASR, streaming English
