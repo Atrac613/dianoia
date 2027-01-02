@@ -1,3 +1,30 @@
+## 0.9.0
+
+- Support **standalone single-file GGUF imports** without a Hugging Face model
+  directory (`importGguf(ggufPath, null, outDir)` and
+  `dianoia import-gguf --gguf=FILE --out=DIR` with `--model` optional):
+  `GgufFile` lazily decodes string and integer metadata arrays
+  (`stringArray` / `intArray`), `ggufConfigJson` and `ggufTokenizerJson`
+  synthesize `config.json` and byte-level BPE `tokenizer.json` directly from
+  embedded GGUF metadata (including Llama 3.1 / 3.2 `rope_freqs.weight` via
+  `RopeSpec.freqFactors`), and LFM3 GGUFs without `partial_rotary_factor`
+  fail loudly instead of guessing.
+- Add **Qwen2 / Qwen2.5** dense model family support (`model_type: "qwen2"`
+  and GGUF `general.architecture: "qwen2"`), including Q/K/V projection biases
+  (`TextModelConfig.attentionBias`) on CPU (`LayerShard`, including
+  multi-worker sharding) and Metal / Vulkan GPU (reusing existing
+  `lab_gpu_enc_steer` mode 0 with zero new shaders), `Qwen2ChatFormat`
+  (ChatML with `<tools>` / `<tool_call>` / `<tool_response>` and no `<think>`
+  block), `qwen2TensorName`, and **Q5_0** GGUF decoding (`GgufType.q5_0` /
+  `dequantizeQ5_0`, preserved as Q8 in auto-detected Q4 bundles).
+- Verified end-to-end on real standalone Hugging Face GGUFs on an M2 Max
+  (zero HF side files): `Qwen2.5-0.5B-Instruct-Q4_K_M` (133 Q5_0 + Q8_0 +
+  Q6_K + Q4_K tensors, untied LM head and 72 QKV biases; imports in 1.8 s,
+  Metal GPU ~206-226 tok/s decode for English, Japanese and tool calling) and
+  `Llama-3.2-1B-Instruct-Q4_K_M` (`rope_freqs.weight`, Q/K un-permutation,
+  Q4_K + Q6_K; imports in 4.0 s, Metal GPU ~200-214 tok/s decode for chat,
+  arithmetic and tool calling), alongside `Qwen3-0.6B-Q8_0` (imports in 2.0 s).
+
 ## 0.8.0
 
 - Add **Llama 3 / 3.1 / 3.2** dense model family support (`model_type: "llama"`
