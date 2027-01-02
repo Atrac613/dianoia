@@ -296,6 +296,70 @@ external void _visionConv(
     Int64,
     Int64,
     Int64,
+    Int64,
+    Int64,
+    Int64,
+    Int64,
+  )
+>(symbol: 'lab_gpu_enc_audio_conv2d', isLeaf: true)
+external void _audioConv2d(
+  int x,
+  int xOffset,
+  int w,
+  int wOffset,
+  int bias,
+  int biasOffset,
+  int out,
+  int outOffset,
+  int freq,
+  int time,
+  int nf,
+  int nt,
+  int channels,
+  int first,
+  int applySilu,
+);
+
+@Native<
+  Void Function(
+    Int64,
+    Int64,
+    Int64,
+    Int64,
+    Int64,
+    Int64,
+    Int64,
+    Int64,
+    Int64,
+    Int64,
+  )
+>(symbol: 'lab_gpu_enc_audio_bias_silu', isLeaf: true)
+external void _audioBiasSilu(
+  int x,
+  int xOffset,
+  int bias,
+  int biasOffset,
+  int out,
+  int outOffset,
+  int freq,
+  int time,
+  int channels,
+  int transpose,
+);
+
+@Native<
+  Void Function(
+    Int64,
+    Int64,
+    Int64,
+    Int64,
+    Int64,
+    Int64,
+    Int64,
+    Int64,
+    Int64,
+    Int64,
+    Int64,
   )
 >(symbol: 'lab_gpu_enc_attention', isLeaf: true)
 external void _attention(
@@ -1805,7 +1869,7 @@ final class GpuLinear {
   // Slot 5 holds the resident residual stream across layers (readback).
   // Slot 6 holds raster-to-token indices (vision) or 1D conv history (audio).
   // Slot 7 holds a zeroed conv history template for batch audio encoding.
-  final _scratch = List<_Buffer?>.filled(8, null);
+  final _scratch = List<_Buffer?>.filled(11, null);
   bool _visionActive = false;
   bool _disposed = false;
 
@@ -2755,6 +2819,151 @@ final class GpuLinear {
     _add(norm, 0, x, 0, n * h);
   }
 
+  /// Runs the 3-stage Conv2d audio downsampling stem and `pre_encode.out`
+  /// projection on the GPU in one command buffer.
+  ///
+  /// Returns a borrowed view of the downsampled output (`[nt3, hiddenSize]`),
+  /// valid until the next GPU call or disposal, or null if a required weight is
+  /// missing, another resident session is active, device limits are exceeded,
+  /// or scratch storage is unavailable.
+  Float32List? tryAudioDownsample({
+    required Float32List mel,
+    required int freq,
+    required int time,
+    required int hiddenSize,
+    required GpuAudioDownsampleSpec spec,
+  }) {
+    final resolved = _resolveAudioDownsample(
+      mel: mel,
+      freq: freq,
+      time: time,
+      hiddenSize: hiddenSize,
+      spec: spec,
+    );
+    if (resolved == null) return null;
+    final scratch = _allocAudioDownsampleScratch(resolved, mel);
+    if (scratch == null) return null;
+    try {
+      final _Buffer outBuf;
+      try {
+        outBuf = _reserve(5, resolved.t3 * hiddenSize, readback: true);
+      } on StateError {
+        _drop(5);
+        return null;
+      }
+      _begin();
+      _encodeAudioDownsample(resolved, scratch, outBuf.handle);
+      if (_commit(1) != 1) throw StateError('GPU command buffer failed');
+      return Float32List.sublistView(outBuf.view, 0, resolved.t3 * hiddenSize);
+    } finally {
+      scratch.releaseTemp();
+    }
+  }
+
+  /// Runs the 3-stage Conv2d audio downsampling stem, `pre_encode.out`, all
+  /// audio encoder [layers], and [postNorm] on the GPU in one command buffer,
+  /// keeping the residual stream resident across the entire encoder.
+  ///
+  /// Returns a borrowed view of the normalized output (`[nt3, hiddenSize]`),
+  /// valid until the next GPU call or disposal, or null if any required weight
+  /// is missing or device limits / scratch storage prevent GPU execution.
+  Float32List? tryAudioEncode({
+    required Float32List mel,
+    required int freq,
+    required int time,
+    required Float32List? rope,
+    required int hiddenSize,
+    required int intermediateSize,
+    required double eps,
+    required String postNorm,
+    required GpuAudioDownsampleSpec downsample,
+    required List<GpuAudioLayerSpec> layers,
+  }) {
+    final resolvedDown = _resolveAudioDownsample(
+      mel: mel,
+      freq: freq,
+      time: time,
+      hiddenSize: hiddenSize,
+      spec: downsample,
+    );
+    if (resolvedDown == null) return null;
+    final prepared = _prepareAudioLayers(
+      xs: null,
+      rope: rope,
+      n: resolvedDown.t3,
+      hiddenSize: hiddenSize,
+      intermediateSize: intermediateSize,
+      eps: eps,
+      postNorm: postNorm,
+      layers: layers,
+    );
+    if (prepared == null) return null;
+    final scratch = _allocAudioDownsampleScratch(resolvedDown, mel);
+    if (scratch == null) return null;
+    try {
+      _begin();
+      _encodeAudioDownsample(resolvedDown, scratch, prepared.audioX.handle);
+      for (final layer in prepared.layers) {
+        _encodeAudioLayer(prepared, layer);
+      }
+      _encodeAudioPostNorm(prepared);
+      if (_commit(1) != 1) throw StateError('GPU command buffer failed');
+      return Float32List.sublistView(
+        prepared.audioX.view,
+        0,
+        prepared.n * hiddenSize,
+      );
+    } finally {
+      scratch.releaseTemp();
+    }
+  }
+
+  /// Starts a GPU-resident audio pass covering downsampling, every encoder
+  /// layer, and [postNorm] one stage at a time (for stage capture). Call
+  /// [GpuAudioRunner.runDownsample] before [GpuAudioRunner.runLayer], and
+  /// always call [GpuAudioRunner.close] in a `finally` block.
+  GpuAudioRunner? startAudioEncode({
+    required Float32List mel,
+    required int freq,
+    required int time,
+    required Float32List? rope,
+    required int hiddenSize,
+    required int intermediateSize,
+    required double eps,
+    required String postNorm,
+    required GpuAudioDownsampleSpec downsample,
+    required List<GpuAudioLayerSpec> layers,
+  }) {
+    final resolvedDown = _resolveAudioDownsample(
+      mel: mel,
+      freq: freq,
+      time: time,
+      hiddenSize: hiddenSize,
+      spec: downsample,
+    );
+    if (resolvedDown == null) return null;
+    final prepared = _prepareAudioLayers(
+      xs: null,
+      rope: rope,
+      n: resolvedDown.t3,
+      hiddenSize: hiddenSize,
+      intermediateSize: intermediateSize,
+      eps: eps,
+      postNorm: postNorm,
+      layers: layers,
+    );
+    if (prepared == null) return null;
+    final scratch = _allocAudioDownsampleScratch(resolvedDown, mel);
+    if (scratch == null) return null;
+    _visionActive = true;
+    return GpuAudioRunner._(
+      this,
+      prepared,
+      downsample: resolvedDown,
+      downsampleScratch: scratch,
+    );
+  }
+
   /// Runs every audio encoder layer in [layers] plus [postNorm] with the
   /// residual stream and RoPE table kept resident on the GPU, encoding the
   /// whole clip in one command buffer.
@@ -2822,8 +3031,248 @@ final class GpuLinear {
     return GpuAudioRunner._(this, prepared);
   }
 
+  _ResolvedAudioDownsample? _resolveAudioDownsample({
+    required Float32List mel,
+    required int freq,
+    required int time,
+    required int hiddenSize,
+    required GpuAudioDownsampleSpec spec,
+  }) {
+    _checkOpen();
+    if (_visionActive) return null;
+    final ch = spec.channels;
+    if (freq < 1 ||
+        time < 1 ||
+        ch < 4 ||
+        ch % 4 != 0 ||
+        hiddenSize < 32 ||
+        mel.length < freq * time) {
+      return null;
+    }
+    final f1 = (freq + 1) ~/ 2, t1 = (time + 1) ~/ 2;
+    final f2 = (f1 + 1) ~/ 2, t2 = (t1 + 1) ~/ 2;
+    final f3 = (f2 + 1) ~/ 2, t3 = (t2 + 1) ~/ 2;
+    if (!(Platform.isMacOS || Platform.isIOS) &&
+        ((f1 * ch + 255) ~/ 256 > 65535 ||
+            t1 > 65535 ||
+            (f2 * t2 + 7) ~/ 8 > 65535)) {
+      return null;
+    }
+    final w0 = _vectors[spec.conv0Weight], b0 = _vectors[spec.conv0Bias];
+    final w2 = _vectors[spec.conv2Weight], b2 = _vectors[spec.conv2Bias];
+    final w3 = _f32Matrices[spec.conv3Weight], b3 = _vectors[spec.conv3Bias];
+    final w5 = _vectors[spec.conv5Weight], b5 = _vectors[spec.conv5Bias];
+    final w6 = _f32Matrices[spec.conv6Weight], b6 = _vectors[spec.conv6Bias];
+    final preW = _matrices[spec.preEncodeWeight];
+    final preB = _vectors[spec.preEncodeBias];
+    if (w0 == null ||
+        b0 == null ||
+        w2 == null ||
+        b2 == null ||
+        w3 == null ||
+        b3 == null ||
+        w5 == null ||
+        b5 == null ||
+        w6 == null ||
+        b6 == null ||
+        preW == null ||
+        preB == null) {
+      return null;
+    }
+    if (w0.length != ch * 9 ||
+        b0.length != ch ||
+        w2.length != ch * 9 ||
+        b2.length != ch ||
+        w3.rows != ch ||
+        w3.cols != ch ||
+        b3.length != ch ||
+        w5.length != ch * 9 ||
+        b5.length != ch ||
+        w6.rows != ch ||
+        w6.cols != ch ||
+        b6.length != ch ||
+        preW.rows != hiddenSize ||
+        preW.cols != ch * f3 ||
+        preB.length != hiddenSize) {
+      throw ArgumentError('GPU audio downsample: incompatible weight shapes');
+    }
+    return _ResolvedAudioDownsample(
+      f0: freq,
+      t0: time,
+      f1: f1,
+      t1: t1,
+      f2: f2,
+      t2: t2,
+      f3: f3,
+      t3: t3,
+      ch: ch,
+      hiddenSize: hiddenSize,
+      w0: w0,
+      b0: b0,
+      w2: w2,
+      b2: b2,
+      w3: w3,
+      b3: b3,
+      w5: w5,
+      b5: b5,
+      w6: w6,
+      b6: b6,
+      preEncodeWeight: preW,
+      preEncodeBias: preB,
+    );
+  }
+
+  // Keep small scratch buffers (<= 16 MB total, covering LiveASR chunks) cached
+  // across calls; allocate larger clip buffers temporarily and free them right
+  // after commit so long recordings do not hold 100+ MB on mobile devices.
+  static const _maxCachedAudioDownsampleFloats = 4 * 1024 * 1024;
+
+  _AudioDownsampleScratch? _allocAudioDownsampleScratch(
+    _ResolvedAudioDownsample d,
+    Float32List mel,
+  ) {
+    final inLen = d.f0 * d.t0;
+    final aLen = d.f1 * d.t1 * d.ch;
+    final bLen = d.f2 * d.t2 * d.ch;
+    final maxBytes = math.max(inLen, math.max(aLen, bLen)) * 4;
+    if (maxBytes > _maxBufferLength()) return null;
+    if (inLen + aLen + bLen <= _maxCachedAudioDownsampleFloats) {
+      try {
+        final inBuf = _reserve(8, inLen);
+        inBuf.view.setRange(0, inLen, mel);
+        final bufA = _reserve(9, aLen);
+        final bufB = _reserve(10, bLen);
+        return _AudioDownsampleScratch(inBuf, bufA, bufB, temporary: false);
+      } on StateError {
+        _drop(8);
+        _drop(9);
+        _drop(10);
+        return null;
+      }
+    }
+    _Buffer? inBuf, bufA, bufB;
+    try {
+      inBuf = _Buffer(inLen);
+      inBuf.view.setRange(0, inLen, mel);
+      bufA = _Buffer(aLen);
+      bufB = _Buffer(bLen);
+      return _AudioDownsampleScratch(inBuf, bufA, bufB, temporary: true);
+    } on StateError {
+      if (bufB != null) _release(bufB.handle);
+      if (bufA != null) _release(bufA.handle);
+      if (inBuf != null) _release(inBuf.handle);
+      return null;
+    }
+  }
+
+  void _encodeAudioDownsample(
+    _ResolvedAudioDownsample d,
+    _AudioDownsampleScratch s,
+    int outHandle,
+  ) {
+    _audioConv2d(
+      s.inBuf.handle,
+      0,
+      d.w0.handle,
+      0,
+      d.b0.handle,
+      0,
+      s.bufA.handle,
+      0,
+      d.f0,
+      d.t0,
+      d.f1,
+      d.t1,
+      d.ch,
+      1,
+      1,
+    );
+    _audioConv2d(
+      s.bufA.handle,
+      0,
+      d.w2.handle,
+      0,
+      d.b2.handle,
+      0,
+      s.bufB.handle,
+      0,
+      d.f1,
+      d.t1,
+      d.f2,
+      d.t2,
+      d.ch,
+      0,
+      0,
+    );
+    _matmulF32(
+      d.w3.buffer.handle,
+      0,
+      s.bufB.handle,
+      0,
+      s.bufA.handle,
+      0,
+      d.ch,
+      d.ch,
+      d.f2 * d.t2,
+    );
+    _audioBiasSilu(
+      s.bufA.handle,
+      0,
+      d.b3.handle,
+      0,
+      s.bufA.handle,
+      0,
+      d.f2,
+      d.t2,
+      d.ch,
+      0,
+    );
+    _audioConv2d(
+      s.bufA.handle,
+      0,
+      d.w5.handle,
+      0,
+      d.b5.handle,
+      0,
+      s.bufB.handle,
+      0,
+      d.f2,
+      d.t2,
+      d.f3,
+      d.t3,
+      d.ch,
+      0,
+      0,
+    );
+    _matmulF32(
+      d.w6.buffer.handle,
+      0,
+      s.bufB.handle,
+      0,
+      s.bufA.handle,
+      0,
+      d.ch,
+      d.ch,
+      d.f3 * d.t3,
+    );
+    _audioBiasSilu(
+      s.bufA.handle,
+      0,
+      d.b6.handle,
+      0,
+      s.bufB.handle,
+      0,
+      d.f3,
+      d.t3,
+      d.ch,
+      1,
+    );
+    d.preEncodeWeight.encode(s.bufB.handle, outHandle, 0, d.t3);
+    _steer(outHandle, 0, d.preEncodeBias.handle, 0, d.t3, d.hiddenSize, 0, 1.0);
+  }
+
   _PreparedAudioLayers? _prepareAudioLayers({
-    required Float32List xs,
+    required Float32List? xs,
     required Float32List? rope,
     required int n,
     required int hiddenSize,
@@ -2837,7 +3286,7 @@ final class GpuLinear {
     if (n < 1 ||
         hiddenSize < 32 ||
         intermediateSize < 1 ||
-        xs.length < n * hiddenSize) {
+        (xs != null && xs.length < n * hiddenSize)) {
       throw ArgumentError('GPU audio layers: bad dimensions');
     }
     if (!(Platform.isMacOS || Platform.isIOS) &&
@@ -2990,7 +3439,7 @@ final class GpuLinear {
     _Buffer? vBuf, ropeBuf, convHist, zeroHist;
     try {
       audioX = _reserve(5, n * hiddenSize, readback: true);
-      audioX.view.setRange(0, n * hiddenSize, xs);
+      if (xs != null) audioX.view.setRange(0, n * hiddenSize, xs);
       normBuf = _reserve(0, n * hiddenSize);
       slot1 = _reserve(
         1,
@@ -3498,18 +3947,126 @@ final class _PreparedAudioLayers {
   final List<_ResolvedAudioLayer> layers;
 }
 
+/// Weight names and channel count for the LFM3-Audio 3-stage Conv2d
+/// downsampling stem and `pre_encode.out` projection on [GpuLinear].
+final class GpuAudioDownsampleSpec {
+  const GpuAudioDownsampleSpec({
+    required this.conv0Weight,
+    required this.conv0Bias,
+    required this.conv2Weight,
+    required this.conv2Bias,
+    required this.conv3Weight,
+    required this.conv3Bias,
+    required this.conv5Weight,
+    required this.conv5Bias,
+    required this.conv6Weight,
+    required this.conv6Bias,
+    required this.preEncodeWeight,
+    required this.preEncodeBias,
+    required this.channels,
+  });
+
+  final String conv0Weight, conv0Bias;
+  final String conv2Weight, conv2Bias;
+  final String conv3Weight, conv3Bias;
+  final String conv5Weight, conv5Bias;
+  final String conv6Weight, conv6Bias;
+  final String preEncodeWeight, preEncodeBias;
+  final int channels;
+}
+
+final class _ResolvedAudioDownsample {
+  const _ResolvedAudioDownsample({
+    required this.f0,
+    required this.t0,
+    required this.f1,
+    required this.t1,
+    required this.f2,
+    required this.t2,
+    required this.f3,
+    required this.t3,
+    required this.ch,
+    required this.hiddenSize,
+    required this.w0,
+    required this.b0,
+    required this.w2,
+    required this.b2,
+    required this.w3,
+    required this.b3,
+    required this.w5,
+    required this.b5,
+    required this.w6,
+    required this.b6,
+    required this.preEncodeWeight,
+    required this.preEncodeBias,
+  });
+
+  final int f0, t0, f1, t1, f2, t2, f3, t3, ch, hiddenSize;
+  final _Buffer w0, b0, w2, b2, b3, w5, b5, b6, preEncodeBias;
+  final _F32Matrix w3, w6;
+  final _Matrix preEncodeWeight;
+}
+
+final class _AudioDownsampleScratch {
+  _AudioDownsampleScratch(
+    this.inBuf,
+    this.bufA,
+    this.bufB, {
+    required this.temporary,
+  });
+
+  final _Buffer inBuf, bufA, bufB;
+  final bool temporary;
+  bool _released = false;
+
+  void releaseTemp() {
+    if (!temporary || _released) return;
+    _released = true;
+    _release(bufB.handle);
+    _release(bufA.handle);
+    _release(inBuf.handle);
+  }
+}
+
 /// Executes prepared audio encoder layers one command buffer at a time while
 /// keeping the residual stream resident on the GPU across layers.
 final class GpuAudioRunner {
-  GpuAudioRunner._(this._gpu, this._prepared);
+  GpuAudioRunner._(
+    this._gpu,
+    this._prepared, {
+    _ResolvedAudioDownsample? downsample,
+    _AudioDownsampleScratch? downsampleScratch,
+  }) : _downsample = downsample,
+       _downsampleScratch = downsampleScratch;
 
   final GpuLinear _gpu;
   final _PreparedAudioLayers _prepared;
+  final _ResolvedAudioDownsample? _downsample;
+  _AudioDownsampleScratch? _downsampleScratch;
   bool _closed = false;
 
   void _checkOpen() {
     if (_closed) throw StateError('the GPU audio runner is closed');
     _gpu._checkOpen();
+  }
+
+  /// Runs the 3-stage Conv2d downsampling stem and `pre_encode.out` into the
+  /// resident buffer in one command buffer.
+  void runDownsample() {
+    _checkOpen();
+    final downsample = _downsample;
+    final scratch = _downsampleScratch;
+    if (downsample == null || scratch == null) {
+      throw StateError('the GPU audio runner has no pending downsampling pass');
+    }
+    _downsampleScratch = null;
+    try {
+      _begin();
+      _gpu._encodeAudioDownsample(downsample, scratch, _prepared.audioX.handle);
+      if (_commit(1) != 1) throw StateError('GPU command buffer failed');
+    } finally {
+      scratch.releaseTemp();
+    }
   }
 
   /// Runs layer [index] in one command buffer, updating the resident residual.
@@ -3551,6 +4108,8 @@ final class GpuAudioRunner {
   void close() {
     if (_closed) return;
     _closed = true;
+    _downsampleScratch?.releaseTemp();
+    _downsampleScratch = null;
     _gpu._visionActive = false;
   }
 }

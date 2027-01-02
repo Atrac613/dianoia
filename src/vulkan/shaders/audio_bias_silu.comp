@@ -1,0 +1,31 @@
+#version 460
+#include "common.glsl"
+
+// Per-channel bias + SiLU for LFM3-Audio pointwise outputs in [freq, time, channels]
+// order. When transpose != 0, writes [time, channels, freq] ready for pre_encode.out.
+layout(local_size_x = 256) in;
+layout(push_constant) uniform Params {
+  Floats x;
+  Floats bias;
+  Floats outBuf;
+  uint freq;
+  uint time;
+  uint channels;
+  uint transpose;
+} p;
+
+void main() {
+  const uint idx = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;
+  const uint total = p.freq * p.channels;
+  if (idx >= total) return;
+  const uint f = idx / p.channels;
+  const uint c = idx % p.channels;
+  const uint t = gl_WorkGroupID.y;
+  const uint inIdx = (f * p.time + t) * p.channels + c;
+  float val = p.x.v[inIdx] + p.bias.v[c];
+  val = val / (1.0 + exp(-val));
+  const uint outIdx = p.transpose != 0u
+      ? (t * p.channels + c) * p.freq + f
+      : inIdx;
+  p.outBuf.v[outIdx] = val;
+}

@@ -131,6 +131,12 @@ static const uint32_t kConv[] =
 static const uint32_t kVisionConv[] =
 #include "vision_conv.inc"
     ;
+static const uint32_t kAudioConv2d[] =
+#include "audio_conv2d.inc"
+    ;
+static const uint32_t kAudioBiasSilu[] =
+#include "audio_bias_silu.inc"
+    ;
 static const uint32_t kAttention[] =
 #include "attention.inc"
     ;
@@ -223,7 +229,7 @@ static VkPhysicalDeviceProperties gProperties;
 static VkDeviceSize gMaxBuffer, gHeapSize;
 static VkPipelineLayout gLayout;
 static VkPipeline gGemvQ8, gGemmQ8, gGemvQ4, gGemmQ4, gGemmF32, gRmsNorm, gHeadNormRope, gConv,
-    gVisionConv, gAttention, gAttentionSplit, gAttentionMerge, gSwiglu, gCopy, gAdd, gSteer, gQuantize,
+    gVisionConv, gAudioConv2d, gAudioBiasSilu, gAttention, gAttentionSplit, gAttentionMerge, gSwiglu, gCopy, gAdd, gSteer, gQuantize,
     gGemmQ8I8, gGemmQ4I8, gAttentionF16, gAttentionSplitF16, gF32ToF16, gAttentionLong,
     gAttentionLongF16;
 static const uint32_t kDecodeRows[] = {1, 2, 4};
@@ -487,6 +493,8 @@ LAB_EXPORT int64_t lab_gpu_init(void) {
   PIPELINE(gHeadNormRope, kHeadNormRope);
   PIPELINE(gConv, kConv);
   PIPELINE(gVisionConv, kVisionConv);
+  PIPELINE(gAudioConv2d, kAudioConv2d);
+  PIPELINE(gAudioBiasSilu, kAudioBiasSilu);
   PIPELINE(gAttention, kAttention);
   // Split attention is optional: a driver that rejects its shaders falls
   // back to the whole kernel (lab_gpu_enc_attention_split).
@@ -1015,6 +1023,42 @@ LAB_EXPORT void lab_gpu_enc_vision_conv(int64_t bc, int64_t weight, int64_t weig
                               (uint32_t)channels, (uint32_t)k};
   dispatch(kKindConv, gVisionConv, &p, sizeof p, groups(channels, 256),
            (uint32_t)(height * width));
+  wrote(out);
+}
+
+typedef struct {
+  uint64_t x, w, bias, out;
+  uint32_t freq, time, nf, nt, channels, first, applySilu, pad;
+} AudioConv2dParams;
+
+LAB_EXPORT void lab_gpu_enc_audio_conv2d(int64_t x, int64_t xOffset, int64_t w, int64_t wOffset,
+                                         int64_t bias, int64_t biasOffset, int64_t out,
+                                         int64_t outOffset, int64_t freq, int64_t time, int64_t nf,
+                                         int64_t nt, int64_t channels, int64_t first,
+                                         int64_t applySilu) {
+  const AudioConv2dParams p = {at(x, xOffset),         at(w, wOffset),
+                               at(bias, biasOffset),   at(out, outOffset),
+                               (uint32_t)freq,         (uint32_t)time,
+                               (uint32_t)nf,           (uint32_t)nt,
+                               (uint32_t)channels,     (uint32_t)(first != 0),
+                               (uint32_t)(applySilu != 0), 0};
+  dispatch(kKindConv, gAudioConv2d, &p, sizeof p, groups(nf * channels, 256), (uint32_t)nt);
+  wrote(out);
+}
+
+typedef struct {
+  uint64_t x, bias, out;
+  uint32_t freq, time, channels, transpose;
+} AudioBiasSiluParams;
+
+LAB_EXPORT void lab_gpu_enc_audio_bias_silu(int64_t x, int64_t xOffset, int64_t bias,
+                                            int64_t biasOffset, int64_t out, int64_t outOffset,
+                                            int64_t freq, int64_t time, int64_t channels,
+                                            int64_t transpose) {
+  const AudioBiasSiluParams p = {at(x, xOffset),     at(bias, biasOffset), at(out, outOffset),
+                                 (uint32_t)freq,     (uint32_t)time,       (uint32_t)channels,
+                                 (uint32_t)(transpose != 0)};
+  dispatch(kKindConv, gAudioBiasSilu, &p, sizeof p, groups(freq * channels, 256), (uint32_t)time);
   wrote(out);
 }
 

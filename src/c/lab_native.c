@@ -453,10 +453,38 @@ static void audio_bias_chunk(const void* data, int64_t chunk, int64_t chunks) {
     for (int64_t i = 0; i < n; i++) dst[i] += b;
   }
 }
+#else
+typedef struct {
+  const float* x;
+  const float* w;
+  const float* bias;
+  float* y;
+  int64_t channels, positions;
+} AudioPointwiseJob;
+
+static void audio_pointwise_chunk(const void* data, int64_t chunk,
+                                  int64_t chunks) {
+  const AudioPointwiseJob* j = (const AudioPointwiseJob*)data;
+  const int64_t c = j->channels, n = j->positions;
+  const int64_t r0 = c * chunk / chunks;
+  const int64_t r1 = c * (chunk + 1) / chunks;
+  for (int64_t out_c = r0; out_c < r1; out_c++) {
+    float* dst = j->y + out_c * n;
+    const float b = j->bias[out_c];
+    for (int64_t i = 0; i < n; i++) dst[i] = b;
+    const float* wrow = j->w + out_c * c;
+    for (int64_t in_c = 0; in_c < c; in_c++) {
+      const float wt = wrow[in_c];
+      const float* src = j->x + in_c * n;
+      for (int64_t i = 0; i < n; i++) dst[i] += wt * src[i];
+    }
+  }
+}
 #endif
 
 // A 1x1 convolution is W[channels, channels] * X[channels, positions].
-// Accelerate consumes the channel-major feature map directly.
+// Accelerate consumes the channel-major feature map directly on Apple;
+// Android and Windows parallelize across output channels in C.
 LAB_EXPORT int64_t lab_audio_pointwise(const float* x, const float* w,
                                         const float* bias, float* y,
                                         int64_t channels, int64_t positions,
@@ -469,8 +497,9 @@ LAB_EXPORT int64_t lab_audio_pointwise(const float* x, const float* w,
   vision_parallel(threads, channels, audio_bias_chunk, &job);
   return 1;
 #else
-  (void)x; (void)w; (void)bias; (void)y; (void)channels; (void)positions; (void)threads;
-  return 0;
+  const AudioPointwiseJob job = {x, w, bias, y, channels, positions};
+  vision_parallel(threads, channels, audio_pointwise_chunk, &job);
+  return 1;
 #endif
 }
 

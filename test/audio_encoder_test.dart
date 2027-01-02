@@ -139,6 +139,40 @@ void main() {
           reason: 'frames=$frames',
         );
       }
+      // Streaming encoder with GPU downsampling matches batch output.
+      final streamFeatures = AudioFeatures.fromLogMel(
+        Float32List.fromList([
+          for (var i = 0; i < 128 * 33; i++)
+            ((i * 17 + i ~/ 5 * 3) % 127 - 63) / 64,
+        ]),
+        frames: 33,
+      );
+      final batch = encoder.encode(streamFeatures);
+      final stream = encoder.startStream();
+      final parts = <Float32List>[];
+      for (var at = 0; at < 33; at += 11) {
+        final chunk = Float32List(128 * 11);
+        for (var m = 0; m < 128; m++) {
+          chunk.setRange(
+            m * 11,
+            (m + 1) * 11,
+            streamFeatures.values,
+            m * 33 + at,
+          );
+        }
+        parts.add(stream.add(AudioFeatures.fromLogMel(chunk, frames: 11)));
+      }
+      parts.add(stream.finish());
+      final joined = Float32List(parts.fold(0, (n, p) => n + p.length));
+      var off = 0;
+      for (final p in parts) {
+        joined.setAll(off, p);
+        off += p.length;
+      }
+      expect(joined.length, batch.length);
+      for (var i = 0; i < batch.length; i++) {
+        expect(joined[i], closeTo(batch[i], 3e-5 * (1 + batch[i].abs())));
+      }
     } finally {
       encoder.close();
     }
@@ -299,5 +333,67 @@ void main() {
     skip: supported && real != null && realOracle != null
         ? false
         : 'set DIANOIA_AUDIO_Q4_MMPROJ and DIANOIA_AUDIO_ENCODER_ORACLE',
+  );
+
+  final benchMmproj = Platform.environment['DIANOIA_AUDIO_BENCH_MMPROJ'];
+  test(
+    'real Q4_0 GPU encoder (downsampling + backbone) matches CPU and frees temp buffers',
+    () {
+      final liveBefore = GpuForward.liveBuffers;
+      final cpu = Lfm3AudioEncoder.load(benchMmproj!);
+      final gpu = Lfm3AudioEncoder.load(benchMmproj);
+      try {
+        expect(gpu.useGpu(), isTrue);
+        final frontend = Lfm3AudioFrontend();
+        for (final seconds in [1, 5, 30]) {
+          final pcm = Float32List(seconds * 16000);
+          for (var i = 0; i < pcm.length; i++) {
+            pcm[i] = 0.25 * math.sin(2 * math.pi * 440 * i / 16000);
+          }
+          final features = frontend.extract(pcm, samplingRate: 16000);
+          final swCpu = Stopwatch()..start();
+          final ref = cpu.encode(features);
+          swCpu.stop();
+
+          // Warm up once, then measure 3 runs.
+          gpu.encode(features);
+          final liveAfterWarm = GpuForward.liveBuffers;
+          final swGpu = Stopwatch()..start();
+          late Float32List out;
+          for (var r = 0; r < 3; r++) {
+            out = gpu.encode(features);
+          }
+          swGpu.stop();
+          expect(GpuForward.liveBuffers, liveAfterWarm);
+
+          expect(out.length, ref.length);
+          var num = 0.0, den = 0.0;
+          for (var i = 0; i < ref.length; i++) {
+            final d = out[i] - ref[i];
+            num += d * d;
+            den += ref[i] * ref[i];
+          }
+          final relL2 = math.sqrt(num / den);
+          expect(relL2, lessThan(1e-4));
+          final gpuMs = swGpu.elapsedMicroseconds / 3000.0;
+          final cpuMs = swCpu.elapsedMicroseconds / 1000.0;
+          // ignore: avoid_print
+          print(
+            '  ${seconds}s (${features.frames} frames): '
+            'CPU=${cpuMs.toStringAsFixed(1)} ms, '
+            'GPU=${gpuMs.toStringAsFixed(1)} ms '
+            '(${(cpuMs / gpuMs).toStringAsFixed(2)}x), '
+            'relL2=${relL2.toStringAsExponential(2)}',
+          );
+        }
+      } finally {
+        gpu.close();
+        cpu.close();
+      }
+      expect(GpuForward.liveBuffers, liveBefore);
+    },
+    skip: supported && gpuStarts && benchMmproj != null
+        ? false
+        : 'set DIANOIA_AUDIO_BENCH_MMPROJ',
   );
 }

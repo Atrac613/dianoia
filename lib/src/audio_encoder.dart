@@ -105,12 +105,30 @@ final class Lfm3AudioEncoder {
       }
       for (final e in _floats.entries) {
         if (e.key == 'a.post_ln.weight' ||
+            e.key == 'a.pre_encode.out.bias' ||
+            e.key == 'a.conv1d.0.weight' ||
+            e.key == 'a.conv1d.0.bias' ||
+            e.key == 'a.conv1d.2.weight' ||
+            e.key == 'a.conv1d.2.bias' ||
+            e.key == 'a.conv1d.3.bias' ||
+            e.key == 'a.conv1d.5.weight' ||
+            e.key == 'a.conv1d.5.bias' ||
+            e.key == 'a.conv1d.6.bias' ||
             e.key.endsWith('.ln1.weight') ||
             e.key.endsWith('.ln2.weight') ||
             e.key.endsWith('.conv_dw.weight') ||
             e.key.endsWith('.attn_q_norm.weight') ||
             e.key.endsWith('.attn_k_norm.weight')) {
           gpu.uploadVector(e.key, e.value);
+        } else if ((e.key == 'a.conv1d.3.weight' ||
+                e.key == 'a.conv1d.6.weight') &&
+            config.convChannels % 4 == 0) {
+          gpu.uploadFloatMatrix(
+            e.key,
+            e.value,
+            config.convChannels,
+            config.convChannels,
+          );
         }
       }
     } catch (_) {
@@ -168,6 +186,22 @@ final class Lfm3AudioEncoder {
     return table;
   }
 
+  GpuAudioDownsampleSpec get _downsampleSpec => GpuAudioDownsampleSpec(
+    conv0Weight: 'a.conv1d.0.weight',
+    conv0Bias: 'a.conv1d.0.bias',
+    conv2Weight: 'a.conv1d.2.weight',
+    conv2Bias: 'a.conv1d.2.bias',
+    conv3Weight: 'a.conv1d.3.weight',
+    conv3Bias: 'a.conv1d.3.bias',
+    conv5Weight: 'a.conv1d.5.weight',
+    conv5Bias: 'a.conv1d.5.bias',
+    conv6Weight: 'a.conv1d.6.weight',
+    conv6Bias: 'a.conv1d.6.bias',
+    preEncodeWeight: 'a.pre_encode.out.weight',
+    preEncodeBias: 'a.pre_encode.out.bias',
+    channels: config.convChannels,
+  );
+
   /// Owned [features.encoderTokens, config.projectionSize] projected rows.
   /// [capture] receives owned copies of intermediate rows for parity checks.
   Float32List encode(
@@ -180,6 +214,61 @@ final class Lfm3AudioEncoder {
         features.values.length != features.frames * config.melBins ||
         features.values.any((x) => !x.isFinite)) {
       throw ArgumentError('expected nonempty finite LFM3-Audio features');
+    }
+    final gpu = _gpu;
+    if (nativeDownsampling && gpu != null) {
+      final c = config;
+      final h = c.hiddenSize;
+      final n = features.encoderTokens;
+      final hasAttn = c.convLayers.contains(false);
+      final rope = hasAttn ? _ropeTable(n) : null;
+      if (capture == null) {
+        final out = gpu.tryAudioEncode(
+          mel: features.values,
+          freq: features.melBins,
+          time: features.frames,
+          rope: rope,
+          hiddenSize: h,
+          intermediateSize: c.intermediateSize,
+          eps: c.normEps,
+          postNorm: 'a.post_ln.weight',
+          downsample: _downsampleSpec,
+          layers: _layerSpecs,
+        );
+        if (out != null) {
+          return _project(out, n);
+        }
+      } else {
+        final runner = gpu.startAudioEncode(
+          mel: features.values,
+          freq: features.melBins,
+          time: features.frames,
+          rope: rope,
+          hiddenSize: h,
+          intermediateSize: c.intermediateSize,
+          eps: c.normEps,
+          postNorm: 'a.post_ln.weight',
+          downsample: _downsampleSpec,
+          layers: _layerSpecs,
+        );
+        if (runner != null) {
+          late final Float32List embedded;
+          try {
+            runner.runDownsample();
+            capture('downsample', runner.snapshot());
+            for (var layer = 0; layer < c.numLayers; layer++) {
+              runner.runLayer(layer);
+              capture('layer.$layer', runner.snapshot());
+            }
+            runner.runPostNorm();
+            embedded = runner.snapshot();
+            capture('embedding', embedded);
+          } finally {
+            runner.close();
+          }
+          return _project(embedded, n, capture: capture);
+        }
+      }
     }
     return _encodeRows(
       _downsample(features),
@@ -300,7 +389,15 @@ final class Lfm3AudioEncoder {
       x = _norm(x, 'a.post_ln.weight', h);
       emit('embedding', x);
     }
-    x = _layerNorm(x, h);
+    return _project(x, n, capture: capture);
+  }
+
+  Float32List _project(
+    Float32List x,
+    int n, {
+    void Function(String stage, Float32List rows)? capture,
+  }) {
+    x = _layerNorm(x, config.hiddenSize);
     x = _linear('mm.a.mlp.1', x, n, bias: true);
     if (NativeKernels.isLoaded && NativeKernels.instance.visionProjector) {
       nativeVisionGelu(x);
@@ -310,7 +407,7 @@ final class Lfm3AudioEncoder {
       }
     }
     x = _linear('mm.a.mlp.3', x, n, bias: true);
-    emit('projected', x);
+    capture?.call('projected', Float32List.fromList(x));
     return x;
   }
 
@@ -523,6 +620,17 @@ final class Lfm3AudioEncoder {
   }
 
   Float32List _downsample(AudioFeatures features) {
+    final gpu = _gpu;
+    if (nativeDownsampling && gpu != null) {
+      final out = gpu.tryAudioDownsample(
+        mel: features.values,
+        freq: features.melBins,
+        time: features.frames,
+        hiddenSize: config.hiddenSize,
+        spec: _downsampleSpec,
+      );
+      if (out != null) return Float32List.fromList(out);
+    }
     var time = features.frames, freq = config.melBins;
     var x = features.values;
     for (final i in [0, 2, 5]) {

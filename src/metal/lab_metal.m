@@ -715,6 +715,76 @@ kernel void vision_conv(device const float* bc [[buffer(0)]],
   out[(ulong)t * h + c] = sum * bc[(ulong)t * 3 * h + h + c];
 }
 
+struct AudioConv2dParams {
+  uint freq, time, nf, nt, channels, first, apply_silu;
+};
+
+// 3x3 stride-2 depthwise Conv2d for LFM3-Audio downsampling.
+// When first != 0, x holds [freq, time]; otherwise [freq, time, channels].
+// Output is written in [nf, nt, channels] order with optional SiLU.
+kernel void audio_conv2d(device const float* x [[buffer(0)]],
+                         device const float* w [[buffer(1)]],
+                         device const float* bias [[buffer(2)]],
+                         device float* out [[buffer(3)]],
+                         constant AudioConv2dParams& p [[buffer(4)]],
+                         uint2 group [[threadgroup_position_in_grid]],
+                         uint tid [[thread_index_in_threadgroup]]) {
+  const uint idx = group.x * 256u + tid;
+  const uint total = p.nf * p.channels;
+  if (idx >= total) return;
+  const uint f = idx / p.channels;
+  const uint c = idx % p.channels;
+  const uint t = group.y;
+  const int sy0 = (int)(2u * f) - 1;
+  const int st0 = (int)(2u * t) - 1;
+  device const float* kw = w + (ulong)c * 9ul;
+  float sum = 0.0f;
+  for (int y = 0; y < 3; y++) {
+    const int sy = sy0 + y;
+    if (sy < 0 || sy >= (int)p.freq) continue;
+    for (int z = 0; z < 3; z++) {
+      const int st = st0 + z;
+      if (st < 0 || st >= (int)p.time) continue;
+      const ulong x_idx = p.first != 0u
+          ? (ulong)sy * p.time + (ulong)st
+          : ((ulong)sy * p.time + (ulong)st) * p.channels + c;
+      sum += x[x_idx] * kw[y * 3 + z];
+    }
+  }
+  float val = sum + bias[c];
+  if (p.apply_silu != 0u) {
+    val = val / (1.0f + exp(-val));
+  }
+  out[((ulong)f * p.nt + t) * p.channels + c] = val;
+}
+
+struct AudioBiasSiluParams {
+  uint freq, time, channels, transpose;
+};
+
+// Per-channel bias + SiLU on [freq, time, channels], with optional transpose
+// to [time, channels, freq] ready for pre_encode.out.
+kernel void audio_bias_silu(device const float* x [[buffer(0)]],
+                            device const float* bias [[buffer(1)]],
+                            device float* out [[buffer(2)]],
+                            constant AudioBiasSiluParams& p [[buffer(3)]],
+                            uint2 group [[threadgroup_position_in_grid]],
+                            uint tid [[thread_index_in_threadgroup]]) {
+  const uint idx = group.x * 256u + tid;
+  const uint total = p.freq * p.channels;
+  if (idx >= total) return;
+  const uint f = idx / p.channels;
+  const uint c = idx % p.channels;
+  const uint t = group.y;
+  const ulong in_idx = ((ulong)f * p.time + t) * p.channels + c;
+  float val = x[in_idx] + bias[c];
+  val = val / (1.0f + exp(-val));
+  const ulong out_idx = p.transpose != 0u
+      ? ((ulong)t * p.channels + c) * p.freq + f
+      : in_idx;
+  out[out_idx] = val;
+}
+
 struct AttentionParams {
   uint position;  // of token 0 (or total keys when full != 0)
   uint window;    // 0: every earlier key; else the last `window` keys
@@ -1410,7 +1480,7 @@ static id<MTLCommandQueue> gQueue;
 static __unsafe_unretained id<MTLComputePipelineState> gGemvQ8Rows[2], gGemvQ4Rows[2];
 static id<MTLComputePipelineState> gDecodePipelines[4];  // keeps them alive
 static id<MTLComputePipelineState> gGemvQ8, gGemmQ8, gGemvQ4, gGemmQ4, gGemmF32, gTouch, gRmsNorm, gHeadNormRope, gConv,
-    gVisionConv, gAttention, gAttentionSplit, gAttentionMerge, gSwiglu, gCopy, gSteer, gAdd, gAttentionF16,
+    gVisionConv, gAudioConv2d, gAudioBiasSilu, gAttention, gAttentionSplit, gAttentionMerge, gSwiglu, gCopy, gSteer, gAdd, gAttentionF16,
     gAttentionSplitF16, gF32ToF16, gAttentionLong, gAttentionLongF16, gAttentionTilesF32_64,
     gAttentionTilesF32_128, gAttentionTilesF16_128;
 static double gLastGpuMs;
@@ -1513,6 +1583,8 @@ int64_t lab_gpu_init(void) {
     gHeadNormRope = pipeline(library, @"head_norm_rope");
     gConv = pipeline(library, @"conv");
     gVisionConv = pipeline(library, @"vision_conv");
+    gAudioConv2d = pipeline(library, @"audio_conv2d");
+    gAudioBiasSilu = pipeline(library, @"audio_bias_silu");
     gAttention = pipeline(library, @"attention");
     // Optional: without them lab_gpu_enc_attention_split falls back to the
     // whole kernel.
@@ -1532,7 +1604,7 @@ int64_t lab_gpu_init(void) {
     gAdd = pipeline(library, @"add_f32");
     gReady = gGemvQ8Rows[0] && gGemvQ8Rows[1] && gGemvQ4Rows[0] && gGemvQ4Rows[1] && gGemvQ8 &&
              gGemmQ8 && gGemvQ4 && gGemmQ4 && gGemmF32 && gTouch && gRmsNorm && gHeadNormRope && gConv &&
-             gVisionConv && gAttention && gSwiglu && gCopy && gSteer && gAdd;
+             gVisionConv && gAudioConv2d && gAudioBiasSilu && gAttention && gSwiglu && gCopy && gSteer && gAdd;
     return gReady;
   }
 }
@@ -2053,6 +2125,50 @@ void lab_gpu_enc_vision_conv(int64_t bc, int64_t weight, int64_t weightOffset, i
   [gEnc setBytes:&p length:sizeof p atIndex:4];
   [gEnc dispatchThreadgroups:MTLSizeMake(((NSUInteger)channels + 255) / 256,
                                          (NSUInteger)(height * width), 1)
+       threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+  profiled(kKindConv);
+}
+
+typedef struct {
+  uint32_t freq, time, nf, nt, channels, first, applySilu;
+} AudioConv2dParams;
+
+void lab_gpu_enc_audio_conv2d(int64_t x, int64_t xOffset, int64_t w, int64_t wOffset,
+                              int64_t bias, int64_t biasOffset, int64_t out, int64_t outOffset,
+                              int64_t freq, int64_t time, int64_t nf, int64_t nt,
+                              int64_t channels, int64_t first, int64_t applySilu) {
+  const AudioConv2dParams p = {(uint32_t)freq,     (uint32_t)time,
+                               (uint32_t)nf,       (uint32_t)nt,
+                               (uint32_t)channels, (uint32_t)(first != 0),
+                               (uint32_t)(applySilu != 0)};
+  [gEnc setComputePipelineState:gAudioConv2d];
+  [gEnc setBuffer:gTable[x] offset:(NSUInteger)xOffset atIndex:0];
+  [gEnc setBuffer:gTable[w] offset:(NSUInteger)wOffset atIndex:1];
+  [gEnc setBuffer:gTable[bias] offset:(NSUInteger)biasOffset atIndex:2];
+  [gEnc setBuffer:gTable[out] offset:(NSUInteger)outOffset atIndex:3];
+  [gEnc setBytes:&p length:sizeof p atIndex:4];
+  [gEnc dispatchThreadgroups:MTLSizeMake(((NSUInteger)(nf * channels) + 255) / 256,
+                                         (NSUInteger)nt, 1)
+       threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+  profiled(kKindConv);
+}
+
+typedef struct {
+  uint32_t freq, time, channels, transpose;
+} AudioBiasSiluParams;
+
+void lab_gpu_enc_audio_bias_silu(int64_t x, int64_t xOffset, int64_t bias, int64_t biasOffset,
+                                 int64_t out, int64_t outOffset, int64_t freq, int64_t time,
+                                 int64_t channels, int64_t transpose) {
+  const AudioBiasSiluParams p = {(uint32_t)freq, (uint32_t)time, (uint32_t)channels,
+                                 (uint32_t)(transpose != 0)};
+  [gEnc setComputePipelineState:gAudioBiasSilu];
+  [gEnc setBuffer:gTable[x] offset:(NSUInteger)xOffset atIndex:0];
+  [gEnc setBuffer:gTable[bias] offset:(NSUInteger)biasOffset atIndex:1];
+  [gEnc setBuffer:gTable[out] offset:(NSUInteger)outOffset atIndex:2];
+  [gEnc setBytes:&p length:sizeof p atIndex:3];
+  [gEnc dispatchThreadgroups:MTLSizeMake(((NSUInteger)(freq * channels) + 255) / 256,
+                                         (NSUInteger)time, 1)
        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
   profiled(kKindConv);
 }

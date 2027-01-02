@@ -1,0 +1,52 @@
+#version 460
+#include "common.glsl"
+
+// 3x3 stride-2 depthwise Conv2d for LFM3-Audio downsampling.
+// When first != 0, x holds [freq, time] (1 channel); otherwise x holds
+// [freq, time, channels]. Weight holds [channels, 3, 3], bias holds [channels],
+// and out receives [nf, nt, channels] with optional SiLU activation.
+layout(local_size_x = 256) in;
+layout(push_constant) uniform Params {
+  Floats x;
+  Floats w;
+  Floats bias;
+  Floats outBuf;
+  uint freq;
+  uint time;
+  uint nf;
+  uint nt;
+  uint channels;
+  uint first;
+  uint applySilu;
+  uint pad;
+} p;
+
+void main() {
+  const uint idx = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;
+  const uint total = p.nf * p.channels;
+  if (idx >= total) return;
+  const uint f = idx / p.channels;
+  const uint c = idx % p.channels;
+  const uint t = gl_WorkGroupID.y;
+  const int sy0 = int(2u * f) - 1;
+  const int st0 = int(2u * t) - 1;
+  const uint wBase = c * 9u;
+  precise float sum = 0.0;
+  for (int y = 0; y < 3; y++) {
+    const int sy = sy0 + y;
+    if (sy < 0 || sy >= int(p.freq)) continue;
+    for (int z = 0; z < 3; z++) {
+      const int st = st0 + z;
+      if (st < 0 || st >= int(p.time)) continue;
+      const uint xIdx = p.first != 0u
+          ? uint(sy) * p.time + uint(st)
+          : (uint(sy) * p.time + uint(st)) * p.channels + c;
+      sum += p.x.v[xIdx] * p.w.v[wBase + uint(y * 3 + z)];
+    }
+  }
+  float val = sum + p.bias.v[c];
+  if (p.applySilu != 0u) {
+    val = val / (1.0 + exp(-val));
+  }
+  p.outBuf.v[(f * p.nt + t) * p.channels + c] = val;
+}
