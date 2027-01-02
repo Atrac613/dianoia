@@ -5,9 +5,12 @@
 On-device text, tool calling, image chat and experimental audio in Dart.
 dianoia runs **LFM3-1.7B** for text and tools, **LFM3-VL-2B** for image
 conversations, and **LFM3-Audio-2B Q4_0** for transcription, speech synthesis
-and English voice conversation. **Qwen3** dense checkpoints (0.6B and 1.7B
-checked) run for text, tools and thinking, from Qwen's official Q8_0 GGUFs
-([Qwen3 support](docs/qwen3_support.md)).
+and English voice conversation. **Qwen3** dense checkpoints (tied and untied;
+0.6B and 1.7B pinned in `ModelStore`, [Qwen3 support](docs/qwen3_support.md))
+and **Llama 3 / 3.1 / 3.2** dense checkpoints (tied and untied, including
+Llama 3 RoPE scaling) run for text and tool calling from Hugging Face
+checkpoints or GGUFs (`Q4_0`, `Q8_0`, `Q4_K_M`, `Q5_K_M`, `Q6_K`, `F16`,
+`BF16`, `F32`).
 
 Dart owns the tokenizer, chat template, graph and conversation state. Native
 code provides quantized CPU kernels and the Metal/Vulkan language backend.
@@ -16,7 +19,8 @@ on the first image and [cached in writable bundles](docs/vision_chat_api.md))
 for LFM3-VL, the mmproj's Q4 for LFM3-Omni. When the language model runs on
 the GPU, the vision encoder's patchifier, embedding norm, 2D spatial
 convolution, attention and feed-forward layers run on the GPU with the
-residual stream resident across layers, and `AudioSynthesizer` runs the
+residual stream resident across layers, `Lfm3AudioEncoder` runs its 17-layer
+backbone on the GPU in one command buffer, and `AudioSynthesizer` runs the
 speech Depthformer on the GPU while overlapping CPU LiquidCodec decoding
 with the language model; otherwise they run in the native CPU kernels.
 
@@ -31,7 +35,9 @@ native CPU/GPU audio encoding and CPU/Metal language inference. Audio model inst
 available through `ModelStore`. An
 [LFM3-Omni-2B Q4_0 research path](docs/lfm3_omni_support.md) reuses the vision
 and audio implementations for image questions, transcription, speech synthesis
-and voice conversation from one model. General-purpose GGUF support is planned.
+and voice conversation from one model. GGUF import covers LFM3, Qwen3 and
+Llama 3 / 3.1 / 3.2 (both tied and untied LM heads, across `Q4_0`, `Q8_0`,
+`Q4_K`, `Q5_K`, `Q6_K`, `F16`, `BF16` and `F32`).
 
 ## Try the Flutter example
 
@@ -433,12 +439,17 @@ dart run dianoia import-gguf --gguf=LFM3-1.7B-QAD-Q4_0.gguf \
   --model=path/to/LFM3-1.7B --out=path/to/LFM3-1.7B-QAD-Q4
 ```
 
-Qwen's Q8_0 GGUF imports the same way, with the BF16 model directory for its
-config and tokenizer:
+Qwen3 and Llama 3 / 3.1 / 3.2 GGUFs (`Q8_0`, `Q4_K_M`, `Q5_K_M`, `Q6_K`,
+`Q4_0`, `F16`, `BF16`, `F32`, tied or untied) import the same way, with the
+matching Hugging Face model directory for `config.json` and `tokenizer.json`
+(pass `--weights=q4` or `--weights=q8` to override the auto-detected cache
+format):
 
 ```bash
 dart run dianoia import-gguf --gguf=Qwen3-0.6B-Q8_0.gguf \
   --model=path/to/Qwen3-0.6B --out=build/qwen3-gguf
+dart run dianoia import-gguf --gguf=Llama-3.2-1B-Instruct-Q4_K_M.gguf \
+  --model=path/to/Llama-3.2-1B-Instruct --out=build/llama32-q4
 ```
 
 The BF16 checkpoint itself can also be renamed into the engine's layout,

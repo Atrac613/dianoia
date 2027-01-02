@@ -1,3 +1,35 @@
+## 0.8.0
+
+- Add **Llama 3 / 3.1 / 3.2** dense model family support (`model_type: "llama"`
+  and GGUF `general.architecture: "llama"`), including optional QK-norm bypass
+  in CPU, Metal and Vulkan `head_norm_rope` kernels (`src/vulkan/spirv/`
+  recompiled), Llama 3.1/3.2 smooth RoPE frequency scaling
+  (`rope_type: "llama3"`), `Llama3ChatFormat` (`<|begin_of_text|>`,
+  `<|start_header_id|>`, `ipython` tool responses and JSON tool-call parsing),
+  `importHfCheckpoint` (`llamaTensorName`) and `importGguf` with lossless /
+  streaming Q and K row un-permutation from llama.cpp's interleaved layout.
+- Support **untied LM heads** (`tie_word_embeddings: false`, `lm_head.weight`,
+  GGUF `output.weight`) across `TextModelConfig`, `importHfCheckpoint`,
+  `importGguf`, `LayerShard` (including multi-worker sharding) and `GpuForward`
+  (skipping GPU buffer wrapping for CPU-only `model.embed_tokens.weight` when
+  untied).
+- Generalize `importGguf` (and `dianoia import-gguf` with optional
+  `--weights=q4|q8`) to decode **Q4_K**, **Q5_K**, **Q6_K**, **Q4_0**,
+  **Q8_0**, **F16**, **BF16** and **F32** tensors (`Q4_K_M`, `Q5_K_M`, etc.)
+  via row-chunked `GgufFile.bytesRange` and `NativeQ4Matrix.quantizeRows`,
+  auto-detecting Q4 vs Q8 bundles while preserving higher-precision
+  `Q6_K`/`Q5_K`/`Q8_0` body tensors as Q8 in auto-detected Q4 bundles and
+  keeping token embeddings and untied LM heads as Q8.
+- Run `Lfm3AudioEncoder`'s 17-layer backbone (10 causal conv + 7 causal
+  sliding-window attention layers + `post_ln`) on the GPU in one command buffer
+  (`GpuLinear.tryAudioLayers` / `startAudioLayers`, reusing existing Metal and
+  Vulkan kernels with zero new shaders), parallelize and unroll C audio
+  downsampling (`lab_audio_depthwise` / `lab_audio_pointwise`) and add unary
+  in-place `nativeSiluInPlace`. On an M2 Max with LFM3-Omni-2B Q4, 30 s audio
+  encoding drops from 379.1 ms to 84.6 ms (4.48 times as fast; downsample from
+  264.5 ms to 53.5 ms, 17-layer backbone from 108.0 ms to ~25 ms; 5 s clip
+  from 193.7 ms on CPU to 19.1 ms on GPU, relative L2 3.08e-6 vs CPU).
+
 ## 0.7.5
 
 - Fix a non-uniform `threadgroup_barrier` in Metal's float32 tiled GEMM
