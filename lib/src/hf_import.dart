@@ -25,7 +25,9 @@ import 'safetensors.dart';
 /// The engine's name for the Qwen3 tensor [name].
 String qwen3TensorName(String name) {
   if (name == 'model.norm.weight') return 'model.embedding_norm.weight';
-  if (name == 'model.embed_tokens.weight') return name;
+  if (name == 'model.embed_tokens.weight' || name == 'lm_head.weight') {
+    return name;
+  }
   final layer = RegExp(r'^model\.layers\.(\d+)\.(.+)$').firstMatch(name);
   if (layer == null) {
     throw FormatException('unexpected Qwen3 tensor $name');
@@ -77,11 +79,11 @@ void importHfCheckpoint(String hfDir, String outDir) {
   try {
     Directory(outDir).createSync(recursive: true);
     // A tied checkpoint may still carry lm_head; the engine uses the
-    // embedding instead.
+    // embedding instead. An untied checkpoint needs lm_head.weight.
     SafetensorsFile.writeMerged(
       target.path,
       sources,
-      keep: (name, _) => name != 'lm_head.weight',
+      keep: (name, _) => !config.tieWordEmbeddings || name != 'lm_head.weight',
       rename: rename,
     );
   } finally {

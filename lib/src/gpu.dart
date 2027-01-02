@@ -1281,11 +1281,14 @@ final class GpuForward {
       _small.view.setAll(at, values);
       at += (values.length + 3) ~/ 4 * 4;
     }
-    _lmHead = matrix('model.embed_tokens.weight', c.vocabSize, h);
+    final lmHeadName = c.lmHeadTensorName;
+    _lmHead = matrix(lmHeadName, c.vocabSize, h);
     final q4Body = cache.shapes.every((shape) {
       final (name, rows, cols) = shape;
+      final isEmbedOrHead =
+          name == lmHeadName || name == 'model.embed_tokens.weight';
       return cache.offsets(name, rows, cols)!.format ==
-          (name == 'model.embed_tokens.weight' ? 'q8' : 'q4');
+          (isEmbedOrHead ? 'q8' : 'q4');
     });
     q8VectorHeadDefaultEligible =
         _registerQ8Head(
@@ -1331,7 +1334,8 @@ final class GpuForward {
     final limit = _maxBufferLength();
     final matrices = [
       for (final (name, rows, cols) in cache.shapes)
-        (name, cache.offsets(name, rows, cols)!),
+        if (config.tieWordEmbeddings || name != 'model.embed_tokens.weight')
+          (name, cache.offsets(name, rows, cols)!),
     ]..sort((a, b) => a.$2.qs.compareTo(b.$2.qs));
     final result = <String, (int, int)>{};
     var pending = <String>[];

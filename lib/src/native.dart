@@ -1496,6 +1496,9 @@ final class NativeQ8Matrix implements NativeMatrix {
     void Function(int first, int count, Float32List out) fill, {
     int chunk = 1024,
   }) {
+    if (cols % 32 != 0) {
+      throw ArgumentError('Q8 needs cols to be a multiple of 32, got $cols');
+    }
     final qs = NativeKernels.allocate<Int8>(rows * cols);
     final scales = NativeKernels.allocate<Float>(rows * cols ~/ 32 * 4);
     try {
@@ -1659,6 +1662,40 @@ final class NativeQ4Matrix implements NativeMatrix {
     final qs = NativeKernels.allocate<Uint8>(rows * cols ~/ 2);
     final scales = NativeKernels.allocate<Uint16>(rows * cols ~/ 32 * 2);
     _quantizeQ4(w.address, qs, scales, rows, cols);
+    return NativeQ4Matrix._(rows, cols, qs, scales);
+  }
+
+  /// Quantizes a matrix too large to hold in float32 at once: [fill] writes
+  /// [count] rows starting at row [first] into its list, [chunk] at a time.
+  factory NativeQ4Matrix.quantizeRows(
+    int rows,
+    int cols,
+    void Function(int first, int count, Float32List out) fill, {
+    int chunk = 1024,
+  }) {
+    if (cols % 32 != 0) {
+      throw ArgumentError('Q4 needs cols to be a multiple of 32, got $cols');
+    }
+    final qs = NativeKernels.allocate<Uint8>(rows * cols ~/ 2);
+    final scales = NativeKernels.allocate<Uint16>(rows * cols ~/ 32 * 2);
+    try {
+      final buffer = Float32List(chunk * cols);
+      for (var first = 0; first < rows; first += chunk) {
+        final count = rows - first < chunk ? rows - first : chunk;
+        fill(first, count, buffer);
+        _quantizeQ4(
+          buffer.address,
+          qs + first * cols ~/ 2,
+          scales + first * cols ~/ 32,
+          count,
+          cols,
+        );
+      }
+    } catch (_) {
+      _free(qs.cast());
+      _free(scales.cast());
+      rethrow;
+    }
     return NativeQ4Matrix._(rows, cols, qs, scales);
   }
 

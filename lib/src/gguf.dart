@@ -1,12 +1,11 @@
-/// Reading llama.cpp's GGUF files, and importing Liquid's quantization-aware
-/// distilled (QAD) Q4_0 LFM3 and Qwen's Q8_0 Qwen3 into this engine's
-/// bundle layout.
+/// Reading llama.cpp's GGUF files, and importing LFM3 and Qwen3 GGUFs
+/// into this engine's bundle layout.
 ///
 /// GGUF: magic `GGUF`, version, tensor and metadata counts, metadata as
 /// typed key-value pairs, tensor infos (name, dims with the fastest first,
 /// type, offset), then tensor data from the next multiple of
-/// `general.alignment` (32 by default). Only the types LFM3's and Qwen3's
-/// files use are supported: F32, F16, BF16, Q4_0, Q8_0 and Q6_K.
+/// `general.alignment` (32 by default). Supported tensor types: F32, F16,
+/// BF16, Q4_0, Q8_0, Q4_K, Q5_K and Q6_K.
 library;
 
 import 'dart:convert';
@@ -28,6 +27,8 @@ enum GgufType {
   bf16(30, 1, 2),
   q4_0(2, 32, 18),
   q8_0(8, 32, 34),
+  q4K(12, 256, 144),
+  q5K(13, 256, 176),
   q6K(14, 256, 210);
 
   const GgufType(this.id, this.blockValues, this.blockBytes);
@@ -54,7 +55,7 @@ final class GgufTensor {
 }
 
 final class GgufFile {
-  GgufFile._(this._file, this.metadata, this.tensors);
+  GgufFile._(this._file, this.metadata, this.tensors, this._unsupportedTypes);
 
   /// Maps and parses [path]. Needs the native kernels (for the mapping).
   factory GgufFile.open(String path) {
@@ -146,9 +147,13 @@ final class GgufFile {
       }
       final dataStart = (at + alignment - 1) ~/ alignment * alignment;
       final tensors = <String, GgufTensor>{};
+      final unsupportedTypes = <String, int>{};
       for (final (name, dims, typeId, offset) in infos) {
         final type = GgufType.values.where((t) => t.id == typeId).firstOrNull;
-        if (type == null) continue; // a type this importer never needs
+        if (type == null) {
+          unsupportedTypes[name] = typeId;
+          continue; // a type this importer never needs
+        }
         final tensor = GgufTensor(name, dims, type, dataStart + offset);
         if (tensors.containsKey(name) ||
             dims.isEmpty ||
@@ -161,7 +166,7 @@ final class GgufFile {
         }
         tensors[name] = tensor;
       }
-      return GgufFile._(file, metadata, tensors);
+      return GgufFile._(file, metadata, tensors, unsupportedTypes);
     } catch (_) {
       file.release();
       rethrow;
@@ -171,18 +176,47 @@ final class GgufFile {
   final MappedFile _file;
   final Map<String, Object?> metadata;
   final Map<String, GgufTensor> tensors;
+  final Map<String, int> _unsupportedTypes;
 
-  Uint8List bytes(GgufTensor t) {
-    if (t.offset < 0 || t.bytes < 0 || t.bytes > _file.length - t.offset) {
+  Uint8List bytes(GgufTensor t) => bytesRange(t, 0, t.bytes);
+
+  /// A slice of [t]'s raw bytes, starting at [byteOffset] for [byteLength]
+  /// bytes, staying within [MappedFile.maxView] even when [t] exceeds it.
+  Uint8List bytesRange(GgufTensor t, int byteOffset, int byteLength) {
+    if (byteOffset < 0 ||
+        byteLength < 0 ||
+        byteOffset > t.bytes ||
+        byteLength > t.bytes - byteOffset ||
+        t.offset < 0 ||
+        t.offset + byteOffset + byteLength > _file.length) {
       throw FormatException('GGUF tensor exceeds file: ${t.name}');
     }
-    return _file.bytes(t.offset, t.bytes);
+    return _file.bytes(t.offset + byteOffset, byteLength);
+  }
+
+  GgufTensor tensorAny(String name, List<int> dims) {
+    final t = tensors[name];
+    if (t == null) {
+      final unsupported = _unsupportedTypes[name];
+      if (unsupported != null) {
+        throw StateError(
+          'GGUF tensor $name has unsupported ggml type $unsupported',
+        );
+      }
+      throw StateError('GGUF lacks $name');
+    }
+    if (t.dims.join(',') != dims.join(',')) {
+      throw StateError('$name is ${t.type.name} ${t.dims}, expected $dims');
+    }
+    return t;
   }
 
   GgufTensor tensor(String name, GgufType type, List<int> dims) {
-    final t = tensors[name] ?? (throw StateError('GGUF lacks $name'));
-    if (t.type != type || t.dims.join(',') != dims.join(',')) {
-      throw StateError('$name is ${t.type.name} ${t.dims}, expected $dims');
+    final t = tensorAny(name, dims);
+    if (t.type != type) {
+      throw StateError(
+        '$name is ${t.type.name} ${t.dims}, expected ${type.name} $dims',
+      );
     }
     return t;
   }
@@ -201,6 +235,27 @@ final class GgufFile {
   /// An F32 tensor's values, copied.
   Float32List f32(GgufTensor t) =>
       Float32List.fromList(Float32List.sublistView(bytes(t)));
+
+  /// A floating-point tensor's values (F32, F16 or BF16), widened to float32.
+  Float32List readFloats(GgufTensor t) {
+    if (t.type == GgufType.f32) return f32(t);
+    final raw = bytes(t);
+    final out = Float32List(t.values);
+    switch (t.type) {
+      case GgufType.f16:
+        for (var i = 0; i < out.length; i++) {
+          out[i] = halfToDouble(raw[2 * i] | raw[2 * i + 1] << 8);
+        }
+      case GgufType.bf16:
+        final words = Uint32List.view(out.buffer);
+        for (var i = 0; i < out.length; i++) {
+          words[i] = (raw[2 * i] | raw[2 * i + 1] << 8) << 16;
+        }
+      default:
+        throw StateError('${t.name} is ${t.type.name}, expected float tensor');
+    }
+    return out;
+  }
 }
 
 /// Q4_0 blocks (half scale, then 16 nibble bytes) split into the engine's
@@ -215,6 +270,102 @@ CachedMatrix splitQ4_0(Uint8List blocks, int rows, int cols) {
     qs.setRange(16 * b, 16 * b + 16, blocks, 18 * b + 2);
   }
   return _RawMatrix('q4', rows, cols, qs, scales);
+}
+
+/// Extracts the 6-bit sub-block scale and min for sub-block [j] (0..7)
+/// from the 12-byte packed `scales` array of a Q4_K / Q5_K super-block
+/// (ggml's `get_scale_min_k4`).
+(int, int) _scaleMinK4(int j, Uint8List data, int base) {
+  if (j < 4) {
+    return (data[base + j] & 63, data[base + j + 4] & 63);
+  }
+  return (
+    (data[base + j + 4] & 0x0f) | ((data[base + j - 4] >> 6) << 4),
+    (data[base + j + 4] >> 4) | ((data[base + j] >> 6) << 4),
+  );
+}
+
+/// Dequantizes [count] Q4_K super-blocks (256 values each, 144 bytes)
+/// starting at block [first] into [out] at [offset], as ggml's
+/// `dequantize_row_q4_K`.
+void dequantizeQ4K(
+  Uint8List data,
+  int first,
+  int count,
+  Float32List out,
+  int offset,
+) {
+  for (var b = first; b < first + count; b++) {
+    final base = b * 144;
+    final d = halfToDouble(data[base] | data[base + 1] << 8);
+    final dmin = halfToDouble(data[base + 2] | data[base + 3] << 8);
+    final scBase = base + 4;
+    var q = base + 16;
+    var y = offset + (b - first) * 256;
+    var isIdx = 0;
+    for (var j = 0; j < 256; j += 64) {
+      final (sc1, m1) = _scaleMinK4(isIdx, data, scBase);
+      final (sc2, m2) = _scaleMinK4(isIdx + 1, data, scBase);
+      final d1 = d * sc1;
+      final min1 = dmin * m1;
+      final d2 = d * sc2;
+      final min2 = dmin * m2;
+      for (var l = 0; l < 32; l++) {
+        out[y + l] = d1 * (data[q + l] & 0x0f) - min1;
+      }
+      for (var l = 0; l < 32; l++) {
+        out[y + 32 + l] = d2 * (data[q + l] >> 4) - min2;
+      }
+      y += 64;
+      q += 32;
+      isIdx += 2;
+    }
+  }
+}
+
+/// Dequantizes [count] Q5_K super-blocks (256 values each, 176 bytes)
+/// starting at block [first] into [out] at [offset], as ggml's
+/// `dequantize_row_q5_K`.
+void dequantizeQ5K(
+  Uint8List data,
+  int first,
+  int count,
+  Float32List out,
+  int offset,
+) {
+  for (var b = first; b < first + count; b++) {
+    final base = b * 176;
+    final d = halfToDouble(data[base] | data[base + 1] << 8);
+    final dmin = halfToDouble(data[base + 2] | data[base + 3] << 8);
+    final scBase = base + 4;
+    final qh = base + 16;
+    var q = base + 48;
+    var y = offset + (b - first) * 256;
+    var isIdx = 0;
+    var u1 = 1;
+    var u2 = 2;
+    for (var j = 0; j < 256; j += 64) {
+      final (sc1, m1) = _scaleMinK4(isIdx, data, scBase);
+      final (sc2, m2) = _scaleMinK4(isIdx + 1, data, scBase);
+      final d1 = d * sc1;
+      final min1 = dmin * m1;
+      final d2 = d * sc2;
+      final min2 = dmin * m2;
+      for (var l = 0; l < 32; l++) {
+        final hi1 = (data[qh + l] & u1) != 0 ? 16 : 0;
+        out[y + l] = d1 * ((data[q + l] & 0x0f) + hi1) - min1;
+      }
+      for (var l = 0; l < 32; l++) {
+        final hi2 = (data[qh + l] & u2) != 0 ? 16 : 0;
+        out[y + 32 + l] = d2 * ((data[q + l] >> 4) + hi2) - min2;
+      }
+      y += 64;
+      q += 32;
+      isIdx += 2;
+      u1 <<= 2;
+      u2 <<= 2;
+    }
+  }
 }
 
 /// Dequantizes [count] Q6_K super-blocks (256 values each) starting at
@@ -283,27 +434,36 @@ CachedMatrix splitQ8_0(Uint8List blocks, int rows, int cols) {
 
 /// Writes an engine bundle for the GGUF checkpoint [ggufPath] into
 /// [outDir], with config.json and tokenizer.json from the Hugging Face
-/// directory [hfDir] (the same model's). Two families are supported:
+/// directory [hfDir] (the same model's). Supports LFM3 and Qwen3, both
+/// tied and untied (`output.weight` -> `lm_head.weight`), across F32, F16,
+/// BF16, Q4_0, Q8_0, Q4_K, Q5_K and Q6_K tensors.
 ///
-/// - LFM3 in Liquid's QAD Q4_0 build: a model.safetensors with the float
-///   tensors under their Hugging Face names, and `lfm3-q4.cache` holding
-///   every matrix as Q4 and the tied embedding, Q6_K in the file,
-///   re-quantized to Q8 for the LM head and token lookup.
-/// - Qwen3 in Qwen's Q8_0 build: the norms under the engine's names
-///   (hf_import.dart), and `qwen3-q8.cache` holding every matrix, the tied
-///   embedding included, as the file's own Q8_0 values. generation_config.json
-///   is copied too when [hfDir] has it, for its end tokens.
+/// When [weights] is omitted, GGUFs with 4-bit body tensors (`Q4_0` or
+/// `Q4_K`, such as Liquid's QAD Q4_0 or llama.cpp's Q4_K_M) write a Q4
+/// bundle (preserving higher-precision `Q6_K`/`Q5_K`/`Q8_0` body tensors
+/// as Q8), while `Q8_0`/`Q6_K`/`Q5_K`/float GGUFs write a Q8 bundle.
+/// Passing [weights] explicitly (`WeightFormat.q4` or `WeightFormat.q8`)
+/// forces all body matrices to that format. Token embeddings and untied
+/// LM heads are always stored as Q8.
 ///
 /// Returns lines comparing each imported tensor family with [hfDir]'s
 /// weights (relative L2 difference over layers 0-3), which shows the layout
 /// is read right: a transposed or reordered tensor differs by about 1.4.
-List<String> importGguf(String ggufPath, String hfDir, String outDir) {
+List<String> importGguf(
+  String ggufPath,
+  String hfDir,
+  String outDir, {
+  WeightFormat? weights,
+}) {
+  if (weights != null && !weights.isNative) {
+    throw ArgumentError.value(weights, 'weights', 'expected q8 or q4');
+  }
   final gguf = GgufFile.open(ggufPath);
   try {
     final c = TextModelConfig.load(hfDir);
     return switch (gguf.metadata['general.architecture']) {
-      'lfm3' => _importLfm3(gguf, ggufPath, c, hfDir, outDir),
-      'qwen3' => _importQwen3(gguf, ggufPath, c, hfDir, outDir),
+      'lfm3' => _importLfm3(gguf, ggufPath, c, hfDir, outDir, weights),
+      'qwen3' => _importQwen3(gguf, ggufPath, c, hfDir, outDir, weights),
       final other => throw StateError(
         '$ggufPath holds $other, which this importer does not read',
       ),
@@ -313,29 +473,206 @@ List<String> importGguf(String ggufPath, String hfDir, String outDir) {
   }
 }
 
+/// Target per-tensor cache format (`'q4'` or `'q8'`) for a GGUF matrix.
+String _targetMatrixFormat(
+  GgufType source, {
+  required WeightFormat bundleWeights,
+  required bool explicitWeights,
+  required bool keepQ8,
+}) {
+  if (keepQ8 || bundleWeights == WeightFormat.q8) return 'q8';
+  if (explicitWeights) return 'q4';
+  // In auto-detected Q4 bundles (e.g. Q4_K_M), preserve higher-precision
+  // body tensors (Q6_K / Q5_K / Q8_0) as Q8 instead of losing bits to Q4.
+  return switch (source) {
+    GgufType.q8_0 || GgufType.q6K || GgufType.q5K => 'q8',
+    _ => 'q4',
+  };
+}
+
+/// Dequantizes [count] rows starting at [firstRow] of matrix [t] (with
+/// [cols] columns) into [out] starting at index 0, reading only the needed
+/// byte range from [gguf].
+void _dequantizeMatrixRows(
+  GgufFile gguf,
+  GgufTensor t,
+  int firstRow,
+  int count,
+  int cols,
+  Float32List out,
+) {
+  final blocksPerRow = cols ~/ t.type.blockValues;
+  final rowBytes = blocksPerRow * t.type.blockBytes;
+  final raw = gguf.bytesRange(t, firstRow * rowBytes, count * rowBytes);
+  final values = count * cols;
+  switch (t.type) {
+    case GgufType.f32:
+      final aligned = raw.offsetInBytes % 4 == 0
+          ? raw
+          : Uint8List.fromList(raw);
+      out.setRange(0, values, Float32List.sublistView(aligned));
+    case GgufType.f16:
+      for (var i = 0; i < values; i++) {
+        out[i] = halfToDouble(raw[2 * i] | raw[2 * i + 1] << 8);
+      }
+    case GgufType.bf16:
+      final words = Uint32List.view(out.buffer, out.offsetInBytes, values);
+      for (var i = 0; i < values; i++) {
+        words[i] = (raw[2 * i] | raw[2 * i + 1] << 8) << 16;
+      }
+    case GgufType.q4_0:
+      final blocks = count * blocksPerRow;
+      for (var b = 0; b < blocks; b++) {
+        final at = 18 * b;
+        final d = halfToDouble(raw[at] | raw[at + 1] << 8);
+        for (var k = 0; k < 16; k++) {
+          final byte = raw[at + 2 + k];
+          out[32 * b + k] = d * ((byte & 15) - 8);
+          out[32 * b + k + 16] = d * ((byte >> 4) - 8);
+        }
+      }
+    case GgufType.q8_0:
+      final blocks = count * blocksPerRow;
+      final q = Int8List.sublistView(raw);
+      for (var b = 0; b < blocks; b++) {
+        final at = 34 * b;
+        final d = halfToDouble(raw[at] | raw[at + 1] << 8);
+        for (var k = 0; k < 32; k++) {
+          out[32 * b + k] = d * q[at + 2 + k];
+        }
+      }
+    case GgufType.q4K:
+      dequantizeQ4K(raw, 0, count * blocksPerRow, out, 0);
+    case GgufType.q5K:
+      dequantizeQ5K(raw, 0, count * blocksPerRow, out, 0);
+    case GgufType.q6K:
+      dequantizeQ6K(raw, 0, count * blocksPerRow, out, 0);
+  }
+}
+
+/// Converts [t] into a [CachedMatrix] of [format] (`'q4'` or `'q8'`),
+/// copying Q4_0 -> q4 and Q8_0 -> q8 without re-quantizing and streaming
+/// row chunks otherwise so large matrices stay within [MappedFile.maxView].
+CachedMatrix _convertGgufMatrix(
+  GgufFile gguf,
+  GgufTensor t,
+  int rows,
+  int cols,
+  String format,
+) {
+  if (format == 'q4' &&
+      t.type == GgufType.q4_0 &&
+      t.bytes <= MappedFile.maxView) {
+    return splitQ4_0(gguf.bytes(t), rows, cols);
+  }
+  if (format == 'q8' &&
+      t.type == GgufType.q8_0 &&
+      t.bytes <= MappedFile.maxView) {
+    return splitQ8_0(gguf.bytes(t), rows, cols);
+  }
+  final blocksPerRow = cols ~/ t.type.blockValues;
+  final rowBytes = blocksPerRow * t.type.blockBytes;
+  final chunk = math.max(1, math.min(1024, MappedFile.maxView ~/ rowBytes));
+  return format == 'q4'
+      ? NativeQ4Matrix.quantizeRows(
+          rows,
+          cols,
+          (first, count, out) =>
+              _dequantizeMatrixRows(gguf, t, first, count, cols, out),
+          chunk: chunk,
+        )
+      : NativeQ8Matrix.quantizeRows(
+          rows,
+          cols,
+          (first, count, out) =>
+              _dequantizeMatrixRows(gguf, t, first, count, cols, out),
+          chunk: chunk,
+        );
+}
+
+/// Produces float32 values of the first [comparedRows] rows as they will be
+/// stored in [format], for [_compare].
+Float32List _importedSample(
+  GgufFile gguf,
+  GgufTensor t,
+  int comparedRows,
+  int cols,
+  String format,
+) {
+  if (format == 'q4' && t.type == GgufType.q4_0) {
+    final rowBytes = cols ~/ 32 * 18;
+    return dequantizeQ4_0(
+      gguf.bytesRange(t, 0, comparedRows * rowBytes),
+      comparedRows * cols,
+    );
+  }
+  if (format == 'q8' && t.type == GgufType.q8_0) {
+    final rowBytes = cols ~/ 32 * 34;
+    return _dequantizeQ8(
+      splitQ8_0(
+        gguf.bytesRange(t, 0, comparedRows * rowBytes),
+        comparedRows,
+        cols,
+      ),
+    );
+  }
+  final raw = Float32List(comparedRows * cols);
+  _dequantizeMatrixRows(gguf, t, 0, comparedRows, cols, raw);
+  if (format == 'q8') {
+    final q = NativeQ8Matrix.quantize(raw, comparedRows, cols);
+    try {
+      return _dequantizeQ8(q);
+    } finally {
+      q.free();
+    }
+  }
+  final q = NativeQ4Matrix.quantize(raw, comparedRows, cols);
+  try {
+    return _dequantizeQ4(q);
+  } finally {
+    q.free();
+  }
+}
+
+void _checkMatrixLayout(GgufTensor t, int cols) {
+  if (cols % 32 != 0 || cols % t.type.blockValues != 0) {
+    throw StateError(
+      '${t.name} has $cols columns, which is not a multiple of '
+      '${math.max(32, t.type.blockValues)} for ${t.type.name}',
+    );
+  }
+}
+
 List<String> _importLfm3(
   GgufFile gguf,
   String ggufPath,
   TextModelConfig c,
   String hfDir,
   String outDir,
+  WeightFormat? requestedWeights,
 ) {
   final h = c.hiddenSize, f = c.intermediateSize, hd = c.headDim;
-  if (gguf.metadata['lfm3.block_count'] != c.numLayers) {
+  if (c.architecture != ModelArchitecture.lfm3 ||
+      gguf.metadata['lfm3.block_count'] != c.numLayers) {
     throw StateError('$ggufPath is not this LFM3 model');
+  }
+  if (c.tieWordEmbeddings && gguf.tensors.containsKey('output.weight')) {
+    throw StateError('$ggufPath has an untied output head');
   }
 
   final small = <String, (List<int>, Float32List)>{};
   // The cache's matrices, made one at a time while it is written: on a
   // phone the whole set (1.1 GB) does not fit in memory at once.
-  final shapes = <(String, String, int, int)>[];
-  final produce = <String, CachedMatrix Function()>{};
+  final pending =
+      <
+        (String, String, GgufTensor, int, int, bool)
+      >[]; // (cache, hf, t, r, c, keepQ8)
   // Imported tensors keyed by their Hugging Face name, for the comparison.
   final imported = <String, Float32List Function()>{};
 
   void vector(String gguf_, String hf, List<int> shape) {
-    final values = gguf.f32(
-      gguf.tensor(gguf_, GgufType.f32, shape.reversed.toList()),
+    final values = gguf.readFloats(
+      gguf.tensorAny(gguf_, shape.reversed.toList()),
     );
     small[hf] = (shape, values);
     imported[hf] = () => values;
@@ -346,34 +683,36 @@ List<String> _importLfm3(
     String cacheName,
     String hfName,
     int rows,
-    int cols,
-  ) {
-    final t = gguf.tensor(gguf_, GgufType.q4_0, [cols, rows]);
-    CachedMatrix split() => splitQ4_0(gguf.bytes(t), rows, cols);
-    shapes.add((cacheName, 'q4', rows, cols));
-    produce[cacheName] = split;
-    imported[hfName] = () => _dequantizeQ4(split());
+    int cols, {
+    bool keepQ8 = false,
+  }) {
+    final t = gguf.tensorAny(gguf_, [cols, rows]);
+    _checkMatrixLayout(t, cols);
+    pending.add((cacheName, hfName, t, rows, cols, keepQ8));
   }
 
   for (var i = 0; i < c.numLayers; i++) {
     final g = 'blk.$i.';
     final p = 'model.layers.$i.';
     vector('${g}attn_norm.weight', '${p}operator_norm.weight', [h]);
-    vector('${g}post_attention_norm.weight', '${p}post_operator_norm.weight', [
-      h,
-    ]);
+    if (c.sandwichNorm) {
+      vector(
+        '${g}post_attention_norm.weight',
+        '${p}post_operator_norm.weight',
+        [h],
+      );
+    }
     vector('${g}ffn_norm.weight', '${p}ffn_norm.weight', [h]);
-    vector('${g}post_ffw_norm.weight', '${p}post_ffn_norm.weight', [h]);
+    if (c.sandwichNorm) {
+      vector('${g}post_ffw_norm.weight', '${p}post_ffn_norm.weight', [h]);
+    }
     final ff = '${p}feed_forward.';
     matrix('${g}ffn_gate.weight', '${ff}w1', '${ff}w1.weight', f, h);
     matrix('${g}ffn_up.weight', '${ff}w3', '${ff}w3.weight', f, h);
     matrix('${g}ffn_down.weight', '${ff}w2', '${ff}w2.weight', h, f);
     if (c.layerTypes[i] == LayerType.conv) {
-      final t = gguf.tensor('${g}shortconv.conv.weight', GgufType.f32, [
-        c.convKernel,
-        h,
-      ]);
-      final values = gguf.f32(t);
+      final t = gguf.tensorAny('${g}shortconv.conv.weight', [c.convKernel, h]);
+      final values = gguf.readFloats(t);
       small['${p}conv.conv.weight'] = ([h, 1, c.convKernel], values);
       imported['${p}conv.conv.weight'] = () => values;
       for (final (gName, hfName, rows) in [
@@ -398,26 +737,44 @@ List<String> _importLfm3(
     }
   }
   vector('output_norm.weight', 'model.embedding_norm.weight', [h]);
-  const embed = 'model.embed_tokens.weight';
-  final embedding = gguf.tensor('token_embd.weight', GgufType.q6K, [
-    h,
-    c.vocabSize,
-  ]);
-  final embedBytes = gguf.bytes(embedding);
-  final perRow = h ~/ 256;
-  shapes.add((embed, 'q8', c.vocabSize, h));
-  produce[embed] = () => NativeQ8Matrix.quantizeRows(
+  matrix(
+    'token_embd.weight',
+    _embedName,
+    _embedName,
     c.vocabSize,
     h,
-    (first, count, out) =>
-        dequantizeQ6K(embedBytes, first * perRow, count * perRow, out, 0),
+    keepQ8: true,
   );
-  imported[embed] = () {
-    const rows = 4096;
-    final out = Float32List(rows * h);
-    dequantizeQ6K(embedBytes, 0, rows * perRow, out, 0);
-    return out;
-  };
+  if (!c.tieWordEmbeddings) {
+    matrix(
+      'output.weight',
+      _lmHeadName,
+      _lmHeadName,
+      c.vocabSize,
+      h,
+      keepQ8: true,
+    );
+  }
+
+  final has4BitBody = pending.any(
+    (p) => !p.$6 && (p.$3.type == GgufType.q4_0 || p.$3.type == GgufType.q4K),
+  );
+  final bundleWeights =
+      requestedWeights ?? (has4BitBody ? WeightFormat.q4 : WeightFormat.q8);
+  final shapes = <(String, String, int, int)>[];
+  final produce = <String, CachedMatrix Function()>{};
+  for (final (cacheName, hfName, t, rows, cols, keepQ8) in pending) {
+    final format = _targetMatrixFormat(
+      t.type,
+      bundleWeights: bundleWeights,
+      explicitWeights: requestedWeights != null,
+      keepQ8: keepQ8,
+    );
+    shapes.add((cacheName, format, rows, cols));
+    produce[cacheName] = () => _convertGgufMatrix(gguf, t, rows, cols, format);
+    final compared = keepQ8 ? math.min(rows, _comparedEmbedRows) : rows;
+    imported[hfName] = () => _importedSample(gguf, t, compared, cols, format);
+  }
 
   Directory(outDir).createSync(recursive: true);
   for (final name in ['config.json', 'tokenizer.json']) {
@@ -425,12 +782,12 @@ List<String> _importLfm3(
   }
   writeSafetensorsF32('$outDir/model.safetensors', small);
   Q8Cache.writeEach(
-    '$outDir/lfm3-q4.cache',
-    Q8Cache.keyFor(outDir, weights: 'q4'),
+    '$outDir/${quantizedCacheName(c, bundleWeights)}',
+    Q8Cache.keyFor(outDir, weights: bundleWeights.name),
     shapes,
     (name) => produce[name]!(),
     done: (m) {
-      if (m is NativeQ8Matrix) m.free();
+      if (m is NativeMatrix) m.free();
     },
   );
   return _compare(hfDir, c, imported);
@@ -442,6 +799,7 @@ List<String> _importQwen3(
   TextModelConfig c,
   String hfDir,
   String outDir,
+  WeightFormat? requestedWeights,
 ) {
   final h = c.hiddenSize, f = c.intermediateSize, hd = c.headDim;
   if (c.architecture != ModelArchitecture.qwen3 ||
@@ -457,46 +815,39 @@ List<String> _importQwen3(
       )) {
     throw StateError('$ggufPath is not this Qwen3 model');
   }
-  if (gguf.tensors.containsKey('output.weight')) {
+  if (c.tieWordEmbeddings && gguf.tensors.containsKey('output.weight')) {
     throw StateError('$ggufPath has an untied output head');
   }
 
   final small = <String, (List<int>, Float32List)>{};
-  final shapes = <(String, String, int, int)>[];
-  final produce = <String, CachedMatrix Function()>{};
+  final pending = <(String, String, GgufTensor, int, int, bool)>[];
   // Imported tensors keyed by their Qwen3 name, for the comparison.
   final imported = <String, Float32List Function()>{};
 
   void vector(String ggufName, String qwen, List<int> shape) {
-    final values = gguf.f32(
-      gguf.tensor(ggufName, GgufType.f32, shape.reversed.toList()),
+    final values = gguf.readFloats(
+      gguf.tensorAny(ggufName, shape.reversed.toList()),
     );
     small[qwen3TensorName(qwen)] = (shape, values);
     imported[qwen] = () => values;
   }
 
-  void matrix(String ggufName, String qwen, int rows, int cols) {
-    final t = gguf.tensor(ggufName, GgufType.q8_0, [cols, rows]);
-    CachedMatrix split() => splitQ8_0(gguf.bytes(t), rows, cols);
+  void matrix(
+    String ggufName,
+    String qwen,
+    int rows,
+    int cols, {
+    bool keepQ8 = false,
+  }) {
+    final t = gguf.tensorAny(ggufName, [cols, rows]);
+    _checkMatrixLayout(t, cols);
     final engine = qwen3TensorName(qwen);
-    // The cache names matrices without `.weight`, except the embedding.
-    final cacheName = engine == _embedName
+    // The cache names matrices without `.weight`, except the embedding and
+    // untied LM head.
+    final cacheName = engine == _embedName || engine == _lmHeadName
         ? engine
         : engine.substring(0, engine.length - '.weight'.length);
-    shapes.add((cacheName, 'q8', rows, cols));
-    produce[cacheName] = split;
-    // The embedding is compared on its first rows only, as LFM3's is: the
-    // whole table would take gigabytes as floats.
-    final compared = engine == _embedName
-        ? math.min(rows, _comparedEmbedRows)
-        : rows;
-    imported[qwen] = () => _dequantizeQ8(
-      splitQ8_0(
-        Uint8List.sublistView(gguf.bytes(t), 0, compared * cols ~/ 32 * 34),
-        compared,
-        cols,
-      ),
-    );
+    pending.add((cacheName, qwen, t, rows, cols, keepQ8));
   }
 
   for (var i = 0; i < c.numLayers; i++) {
@@ -519,7 +870,32 @@ List<String> _importQwen3(
     }
   }
   vector('output_norm.weight', 'model.norm.weight', [h]);
-  matrix('token_embd.weight', _embedName, c.vocabSize, h);
+  matrix('token_embd.weight', _embedName, c.vocabSize, h, keepQ8: true);
+  if (!c.tieWordEmbeddings) {
+    matrix('output.weight', _lmHeadName, c.vocabSize, h, keepQ8: true);
+  }
+
+  final has4BitBody = pending.any(
+    (p) => !p.$6 && (p.$3.type == GgufType.q4_0 || p.$3.type == GgufType.q4K),
+  );
+  final bundleWeights =
+      requestedWeights ?? (has4BitBody ? WeightFormat.q4 : WeightFormat.q8);
+  final shapes = <(String, String, int, int)>[];
+  final produce = <String, CachedMatrix Function()>{};
+  for (final (cacheName, qwen, t, rows, cols, keepQ8) in pending) {
+    final format = _targetMatrixFormat(
+      t.type,
+      bundleWeights: bundleWeights,
+      explicitWeights: requestedWeights != null,
+      keepQ8: keepQ8,
+    );
+    shapes.add((cacheName, format, rows, cols));
+    produce[cacheName] = () => _convertGgufMatrix(gguf, t, rows, cols, format);
+    // Embeddings and untied LM heads are compared on their first rows only:
+    // the whole table would take gigabytes as floats.
+    final compared = keepQ8 ? math.min(rows, _comparedEmbedRows) : rows;
+    imported[qwen] = () => _importedSample(gguf, t, compared, cols, format);
+  }
 
   Directory(outDir).createSync(recursive: true);
   for (final name in [
@@ -534,15 +910,19 @@ List<String> _importQwen3(
   }
   writeSafetensorsF32('$outDir/model.safetensors', small);
   Q8Cache.writeEach(
-    '$outDir/${quantizedCacheName(c, WeightFormat.q8)}',
-    Q8Cache.keyFor(outDir, weights: 'q8'),
+    '$outDir/${quantizedCacheName(c, bundleWeights)}',
+    Q8Cache.keyFor(outDir, weights: bundleWeights.name),
     shapes,
     (name) => produce[name]!(),
+    done: (m) {
+      if (m is NativeMatrix) m.free();
+    },
   );
   return _compare(hfDir, c, imported);
 }
 
 const _embedName = 'model.embed_tokens.weight';
+const _lmHeadName = 'lm_head.weight';
 
 /// Embedding rows [importGguf] compares, as `_compare` does for LFM3.
 const _comparedEmbedRows = 4096;

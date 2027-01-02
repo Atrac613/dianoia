@@ -61,6 +61,7 @@ final class TextModelConfig {
     required this.slidingRope,
     required this.sandwichNorm,
     required this.attentionOutputGate,
+    required this.tieWordEmbeddings,
     required this.eosTokenIds,
   });
 
@@ -118,6 +119,7 @@ final class TextModelConfig {
     slidingRope: slidingRope,
     sandwichNorm: sandwichNorm,
     attentionOutputGate: attentionOutputGate,
+    tieWordEmbeddings: tieWordEmbeddings,
     eosTokenIds: List.unmodifiable([...eosTokenIds, ...extra]),
   );
 
@@ -140,10 +142,9 @@ final class TextModelConfig {
       case final type:
         throw FormatException('config.json: unsupported model_type $type');
     }
-    if (field<bool>('tie_word_embeddings') != true ||
-        field<bool>('conv_bias') != false) {
+    if (field<bool>('conv_bias') != false) {
       throw const FormatException(
-        'config.json: only tied embeddings and bias-free convs are supported',
+        'config.json: only bias-free convs are supported',
       );
     }
 
@@ -189,6 +190,7 @@ final class TextModelConfig {
       slidingRope: ropeFor('sliding_attention'),
       sandwichNorm: field<bool>('use_sandwich_norm'),
       attentionOutputGate: true,
+      tieWordEmbeddings: field<bool>('tie_word_embeddings'),
       eosTokenIds: List.unmodifiable(_eosIds(eos)),
     );
   }
@@ -199,11 +201,7 @@ final class TextModelConfig {
     Map<String, Object?> json,
     T Function<T>(String key) field,
   ) {
-    if (field<bool>('tie_word_embeddings') != true) {
-      throw const FormatException(
-        'config.json: only tied embeddings are supported',
-      );
-    }
+    final tied = field<bool>('tie_word_embeddings');
     if (json['attention_bias'] == true ||
         json['use_sliding_window'] == true ||
         json['rope_scaling'] != null) {
@@ -249,6 +247,7 @@ final class TextModelConfig {
       slidingRope: rope,
       sandwichNorm: false,
       attentionOutputGate: false,
+      tieWordEmbeddings: tied,
       eosTokenIds: List.unmodifiable(_eosIds(eos)),
     );
   }
@@ -271,6 +270,14 @@ final class TextModelConfig {
   /// Whether attention layers scale each head's output by
   /// sigmoid(gate_proj(x)) before o_proj.
   final bool attentionOutputGate;
+
+  /// Whether the LM head shares weights with `model.embed_tokens.weight`.
+  /// When false, the LM head is stored separately under `lm_head.weight`.
+  final bool tieWordEmbeddings;
+
+  /// The tensor name holding the LM head matrix.
+  String get lmHeadTensorName =>
+      tieWordEmbeddings ? 'model.embed_tokens.weight' : 'lm_head.weight';
 
   /// Tokens that end a reply, the first being config.json's own.
   final List<int> eosTokenIds;

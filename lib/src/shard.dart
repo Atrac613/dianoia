@@ -140,6 +140,7 @@ final class LayerShard {
     final hd = c.headDim;
     final group = c.numHeads ~/ c.numKvHeads;
     final st = SafetensorsFile.open('$modelDir/model.safetensors');
+    final lmHeadName = c.lmHeadTensorName;
     // Reads lazily so a cached Q8 matrix skips the safetensors read.
     Linear linear(
       String name,
@@ -147,10 +148,10 @@ final class LayerShard {
       int cols,
       Float32List Function() read,
     ) {
-      // The tied LM head stays Q8 under Q4 (see WeightFormat.q4).
+      // The LM head stays Q8 under Q4 (see WeightFormat.q4).
       final f = keepF32.any(name.contains)
           ? WeightFormat.f32
-          : format == WeightFormat.q4 && name == 'model.embed_tokens.weight'
+          : format == WeightFormat.q4 && name == lmHeadName
           ? WeightFormat.q8
           : format;
       if (f.isNative) {
@@ -338,13 +339,12 @@ final class LayerShard {
           ),
         );
       }
-      const embed = 'model.embed_tokens.weight';
       final (v0, v1) = shareOf(c.vocabSize, index, shards, align: 2);
       final lmHead = linear(
-        embed,
+        lmHeadName,
         v1 - v0,
         h,
-        () => readSlice(st, embed, c.vocabSize, h, rowRanges: [(v0, v1)]),
+        () => readSlice(st, lmHeadName, c.vocabSize, h, rowRanges: [(v0, v1)]),
       );
       return LayerShard._(
         c,

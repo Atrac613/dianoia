@@ -780,9 +780,22 @@ Future<int> _importVlBackbone(Map<String, String> flags) async {
 Future<int> _importGguf(Map<String, String> flags) async {
   final require = _requirer(flags);
   final outDir = require('out');
+  final weights = switch (flags['weights']) {
+    null => null,
+    'q4' => WeightFormat.q4,
+    'q8' => WeightFormat.q8,
+    final other => throw ArgumentError(
+      '--weights=$other: expected q4 or q8 for import-gguf',
+    ),
+  };
   _loadNative(flags, needed: true);
   final sw = Stopwatch()..start();
-  final comparison = importGguf(require('gguf'), require('model'), outDir);
+  final comparison = importGguf(
+    require('gguf'),
+    require('model'),
+    outDir,
+    weights: weights,
+  );
   var bytes = 0;
   for (final f in Directory(outDir).listSync().whereType<File>()) {
     bytes += f.lengthSync();
